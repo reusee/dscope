@@ -519,6 +519,102 @@ type _FlatLayer2 struct {
 	val1  [1]_Value
 }
 
+const flattenMergeThreshold = 64
+
+type _FlattenRefresher struct {
+	layer *_StackedMap
+	next  *_FlattenRefresher
+}
+
+func refreshFlattenedValue(v _Value, refreshers *_FlattenRefresher) _Value {
+	for r := refreshers; r != nil; r = r.next {
+		if containsID(*r.layer.extra.reset.ids, v.id) {
+			v = r.layer.refreshValue(v)
+		}
+	}
+	return v
+}
+
+func mergeFlattenedCursors(cursors []_MetaMergeCursor, total int) []_Value {
+	flatValues := make([]_Value, 0, total)
+	if len(cursors) == 2 &&
+		cursors[0].refreshers == nil && cursors[1].refreshers == nil &&
+		cursors[0].layer.count > 2 && cursors[1].layer.count > 2 {
+		merged, _ := mergeSortedMetaValues(flatValues, cursors[0].layer.extra.values, cursors[1].layer.extra.values)
+		return merged
+	}
+	for len(cursors) > 1 {
+		var selected _Value
+		var minID _TypeID
+		selectedCursor := 0
+		for i := range cursors {
+			v, _ := cursors[i].peek()
+			if i == 0 || v.id < minID {
+				selected, minID, selectedCursor = v, v.id, i
+			}
+		}
+		if refreshers := cursors[selectedCursor].refreshers; refreshers == nil {
+			flatValues = append(flatValues, selected)
+		} else {
+			flatValues = append(flatValues, refreshFlattenedValue(selected, refreshers))
+		}
+		active := cursors[:0]
+		for i := range cursors {
+			cursor := cursors[i]
+			if v, _ := cursor.peek(); v.id == minID {
+				cursor.pos++
+			}
+			if _, ok := cursor.peek(); ok {
+				active = append(active, cursor)
+			}
+		}
+		cursors = active
+	}
+	if len(cursors) == 1 {
+		cursor := &cursors[0]
+		if cursor.refreshers == nil {
+			return cursor.appendTo(flatValues)
+		}
+		for {
+			v, ok := cursor.peek()
+			if !ok {
+				break
+			}
+			flatValues = append(flatValues, refreshFlattenedValue(v, cursor.refreshers))
+			cursor.pos++
+		}
+	}
+	return flatValues
+}
+
+func (s *_StackedMap) flattenMerged() *_StackedMap {
+	var cursorBuf [stackHeightLimit + 3]_MetaMergeCursor
+	cursors := cursorBuf[:0]
+	total := 0
+	var refreshers *_FlattenRefresher
+	hasRefreshers := false
+	for cur := s; cur != nil; cur = cur.Next {
+		if cur.count > 0 {
+			cursors = append(cursors, _MetaMergeCursor{layer: cur, refreshers: refreshers})
+			total += int(cur.count)
+		}
+		if cur.extra != nil {
+			if reset := cur.extra.reset; reset != nil && reset.base == nil {
+				refreshers = &_FlattenRefresher{layer: cur, next: refreshers}
+				hasRefreshers = true
+			}
+		}
+	}
+	flatValues := mergeFlattenedCursors(cursors, total)
+	layer := newStackedMapLayer(nil, len(flatValues))
+	layer.copySortedValues(flatValues)
+	layer.buildIndex()
+	if hb := s.hot.Load(); hb != nil && !hasRefreshers {
+		layer.hot.Store(hb)
+	}
+	return layer
+}
+
 func (s *_StackedMap) flatten() *_StackedMap {
 	if s == nil {
 		return nil
@@ -547,6 +643,9 @@ func (s *_StackedMap) flatten() *_StackedMap {
 		}
 		layer.buildIndex()
 		return layer
+	}
+	if s.Len() >= flattenMergeThreshold {
+		return s.flattenMerged()
 	}
 
 	var buf [32]_Value

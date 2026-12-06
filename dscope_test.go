@@ -708,6 +708,52 @@ func TestFlatten(t *testing.T) {
 	}
 }
 
+func TestFlattenMergedPreservesOverridesAndResets(t *testing.T) {
+	const layerSize = 64
+	initializers := make([]_Initializer, 2*layerSize)
+	lower := make([]_Value, layerSize)
+	upper := make([]_Value, layerSize)
+	for i := range lower {
+		initializers[i].Def = i
+		lower[i] = _Value{id: _TypeID(i + 4), initializer: &initializers[i]}
+	}
+	for i := range upper {
+		j := layerSize + i
+		initializers[j].Def = j
+		upper[i] = _Value{id: _TypeID(i + 60), initializer: &initializers[j]}
+	}
+	base := (*_StackedMap)(nil).Append(lower).Append(upper)
+	refreshIDs := []_TypeID{10}
+	base.markRefresh(&refreshIDs)
+
+	flat := base.flatten()
+	if flat.count != 120 {
+		t.Fatalf("got %d values, want 120", flat.count)
+	}
+	for i, value := range flat.extra.values {
+		wantID := _TypeID(i + 4)
+		if value.id != wantID {
+			t.Fatalf("value %d has ID %d, want %d", i, value.id, wantID)
+		}
+		original := &initializers[wantID-4]
+		if wantID >= 60 {
+			original = &initializers[layerSize+int(wantID-60)]
+		}
+		if wantID == 10 {
+			if value.initializer == original {
+				t.Fatal("reset value kept its original initializer")
+			}
+			if value.initializer.Def != original.Def {
+				t.Fatal("reset value changed its definition")
+			}
+			continue
+		}
+		if value.initializer != original {
+			t.Fatalf("value ID %d has the wrong initializer", wantID)
+		}
+	}
+}
+
 func TestOverwriteNew(t *testing.T) {
 	scope := New(
 		func() int {

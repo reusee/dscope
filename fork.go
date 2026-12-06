@@ -69,7 +69,8 @@ dscope fork flatten theory:
   scans. Metadata work scales with the number of mappings and layers, not with
   the square of the mapping count.
 - Flattening is transparent: effective values and override semantics are
-  preserved. Users never need to compact scopes manually.
+  preserved. Compaction scales with mappings and layers rather than pairwise
+  duplicate comparisons. Users never need to compact scopes manually.
 `
 
 // @@ai keep flat-layer lookups allocation free
@@ -591,9 +592,10 @@ func collectEffectiveMeta(base *_StackedMap, sortedNew []_Value, dst []_Value) (
 }
 
 type _MetaMergeCursor struct {
-	layer  *_StackedMap
-	values []_Value
-	pos    int
+	layer      *_StackedMap
+	values     []_Value
+	refreshers *_FlattenRefresher
+	pos        int
 }
 
 func (c *_MetaMergeCursor) peek() (_Value, bool) {
