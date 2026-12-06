@@ -492,6 +492,49 @@ func TestCollectEffectiveMetaSortedBase(t *testing.T) {
 	}
 }
 
+func TestCollectEffectiveMetaMergedLayers(t *testing.T) {
+	const size = 64
+	values := make([]_Value, size)
+	for i := range values {
+		values[i] = _Value{
+			id:       _TypeID(2 * (i + 1)),
+			typeInfo: &_TypeInfo{Position: i},
+		}
+	}
+	base := (*_StackedMap)(nil).Append(values[:size/2]).Append(values[size/2:])
+	base = base.Append([]_Value{{id: 40, typeInfo: &_TypeInfo{Position: 2000}}})
+	newValues := []_Value{
+		{id: 1, typeInfo: &_TypeInfo{Position: -1}},
+		{id: 20, typeInfo: &_TypeInfo{Position: 1000}},
+	}
+	got, maxID := collectEffectiveMeta(base, newValues, nil)
+	if len(got) != size+1 {
+		t.Fatalf("got %d values, want %d", len(got), size+1)
+	}
+	if maxID != values[size-1].id {
+		t.Fatalf("got max ID %d, want %d", maxID, values[size-1].id)
+	}
+	if got[0].id != 1 || got[0].typeInfo.Position != -1 {
+		t.Fatalf("new leading value was not preserved: %+v", got[0])
+	}
+	for i, original := range values {
+		value := got[i+1]
+		if value.id != original.id {
+			t.Fatalf("value %d has ID %d, want %d", i, value.id, original.id)
+		}
+		wantPosition := original.typeInfo.Position
+		switch original.id {
+		case 20:
+			wantPosition = 1000
+		case 40:
+			wantPosition = 2000
+		}
+		if value.typeInfo.Position != wantPosition {
+			t.Fatalf("value ID %d has position %d, want %d", value.id, value.typeInfo.Position, wantPosition)
+		}
+	}
+}
+
 // BenchmarkForkLookup isolates the lookup of a cached forker.
 func BenchmarkForkLookup(b *testing.B) {
 	scope := New()

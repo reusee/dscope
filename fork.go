@@ -65,6 +65,9 @@ dscope fork flatten theory:
   fresh initializers comes into existence at that access. A Fork therefore pays
   neither for the size of the affected set nor for the values the new scope
   never resolves.
+- Uncached fork analysis preserves layer precedence without pairwise duplicate
+  scans. Metadata work scales with the number of mappings and layers, not with
+  the square of the mapping count.
 - Flattening is transparent: effective values and override semantics are
   preserved. Users never need to compact scopes manually.
 `
@@ -428,9 +431,67 @@ func mergeSortedMetaValues(dst, sortedNew, baseValues []_Value) ([]_Value, _Type
 	return dst, maxID
 }
 
+func mergeSortedMetaLayers(base *_StackedMap, sortedNew []_Value, dst []_Value) ([]_Value, _TypeID) {
+	var cursorBuf [stackHeightLimit + 3]_MetaMergeCursor
+	cursors := cursorBuf[:0]
+	if len(sortedNew) > 0 {
+		cursors = append(cursors, _MetaMergeCursor{values: sortedNew})
+	}
+	total := len(sortedNew)
+	for cur := base; cur != nil; {
+		if cur.isLazyReset() {
+			cur = cur.extra.reset.base
+			continue
+		}
+		if cur.count > 2 {
+			cursors = append(cursors, _MetaMergeCursor{values: cur.extra.values})
+			total += int(cur.count)
+		} else if cur.count > 0 {
+			cursors = append(cursors, _MetaMergeCursor{layer: cur})
+			total += int(cur.count)
+		}
+		cur = cur.Next
+	}
+	dst = slices.Grow(dst, total)
+	for len(cursors) > 1 {
+		var selected _Value
+		var minID _TypeID
+		for i := range cursors {
+			v, _ := cursors[i].peek()
+			if i == 0 || v.id < minID {
+				selected, minID = v, v.id
+			}
+		}
+		dst = append(dst, selected)
+		active := cursors[:0]
+		for i := range cursors {
+			cursor := cursors[i]
+			if v, _ := cursor.peek(); v.id == minID {
+				cursor.pos++
+			}
+			if _, ok := cursor.peek(); ok {
+				active = append(active, cursor)
+			}
+		}
+		cursors = active
+	}
+	if len(cursors) == 1 {
+		dst = cursors[0].appendTo(dst)
+	}
+	if len(dst) == 0 {
+		return dst, 0
+	}
+	return dst, dst[len(dst)-1].id
+}
+
 func collectEffectiveMeta(base *_StackedMap, sortedNew []_Value, dst []_Value) ([]_Value, _TypeID) {
-	if len(dst) == 0 && base != nil && base.Next == nil && base.count > 2 && !base.isLazyReset() {
-		return mergeSortedMetaValues(dst, sortedNew, base.extra.values)
+	if len(dst) == 0 && base != nil {
+		if base.Next == nil && base.count > 2 && !base.isLazyReset() {
+			return mergeSortedMetaValues(dst, sortedNew, base.extra.values)
+		}
+		if base.Len()+len(sortedNew) >= 32 {
+			return mergeSortedMetaLayers(base, sortedNew, dst)
+		}
 	}
 
 	var maxID _TypeID
@@ -463,6 +524,47 @@ func collectEffectiveMeta(base *_StackedMap, sortedNew []_Value, dst []_Value) (
 		return cmp.Compare(a.id, b.id)
 	})
 	return dst, maxID
+}
+
+type _MetaMergeCursor struct {
+	layer  *_StackedMap
+	values []_Value
+	pos    int
+}
+
+func (c *_MetaMergeCursor) peek() (_Value, bool) {
+	if c.layer == nil {
+		if c.pos >= len(c.values) {
+			return _Value{}, false
+		}
+		return c.values[c.pos], true
+	}
+	if c.pos >= int(c.layer.count) {
+		return _Value{}, false
+	}
+	if c.pos == 0 {
+		return c.layer.val0, true
+	}
+	if c.layer.count == 2 {
+		return c.layer.extra.values[0], true
+	}
+	return c.layer.extra.values[c.pos], true
+}
+
+func (c *_MetaMergeCursor) appendTo(dst []_Value) []_Value {
+	if c.values != nil {
+		dst = append(dst, c.values[c.pos:]...)
+		c.pos = len(c.values)
+		return dst
+	}
+	for {
+		v, ok := c.peek()
+		if !ok {
+			return dst
+		}
+		dst = append(dst, v)
+		c.pos++
+	}
 }
 
 func appendUniqueMetaValue(dst []_Value, d _Value, maxID _TypeID) ([]_Value, _TypeID) {
