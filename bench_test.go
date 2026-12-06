@@ -405,6 +405,19 @@ func BenchmarkNewStackedMapLayer(b *testing.B) {
 	}
 }
 
+func BenchmarkFlattenLarge(b *testing.B) {
+	const size = 16384
+	values := make([]_Value, size)
+	for i := range values {
+		values[i] = _Value{id: _TypeID(i + 4)}
+	}
+	base := (*_StackedMap)(nil).Append(values[:size/2]).Append(values[size/2:])
+	b.ResetTimer()
+	for b.Loop() {
+		benchSink = base.flatten()
+	}
+}
+
 // BenchmarkForkApply isolates applying a prebuilt forker to a base scope.
 func BenchmarkForkApply(b *testing.B) {
 	scope := New()
@@ -482,6 +495,80 @@ func BenchmarkAnalyzeForkDependenciesChainLarge(b *testing.B) {
 	for b.Loop() {
 		_ = analyzeForkDependencies(nil, values, maxID, nil, false)
 	}
+}
+
+func BenchmarkCheckDuplicateOutputsLarge(b *testing.B) {
+	const size = 32768
+	ids := make([]_TypeID, size)
+	origins := make([]_DefOrigin, size)
+	for i := range ids {
+		ids[i] = _TypeID(i + 4)
+		origins[i].defIndex = i
+	}
+	b.ResetTimer()
+	for b.Loop() {
+		checkDuplicateOutputs(ids, origins)
+	}
+}
+
+func TestCheckDuplicateOutputsLarge(t *testing.T) {
+	ids := []_TypeID{
+		getTypeID(reflect.TypeFor[T1]()),
+		getTypeID(reflect.TypeFor[T2]()),
+		getTypeID(reflect.TypeFor[T3]()),
+		getTypeID(reflect.TypeFor[T4]()),
+		getTypeID(reflect.TypeFor[T5]()),
+		getTypeID(reflect.TypeFor[T6]()),
+		getTypeID(reflect.TypeFor[T7]()),
+		getTypeID(reflect.TypeFor[T8]()),
+		getTypeID(reflect.TypeFor[T9]()),
+	}
+	origins := make([]_DefOrigin, len(ids)+1)
+	for i := range origins {
+		origins[i].defIndex = i
+	}
+	checkDuplicateOutputs(ids, origins[:len(ids)])
+	ids = append(ids, ids[4])
+	defer func() {
+		if recover() == nil {
+			t.Fatal("duplicate output was not rejected")
+		}
+	}()
+	checkDuplicateOutputs(ids, origins)
+}
+
+func TestCheckDuplicateOutputsSortedDuplicate(t *testing.T) {
+	ids := make([]_TypeID, 16)
+	origins := make([]_DefOrigin, len(ids))
+	for i := range ids {
+		ids[i] = _TypeID(i + 4)
+		origins[i].defIndex = i
+	}
+	ids[8] = ids[7]
+	defer func() {
+		if recover() == nil {
+			t.Fatal("adjacent duplicate in sorted IDs was not rejected")
+		}
+	}()
+	checkDuplicateOutputs(ids, origins)
+}
+
+func TestCheckDuplicateOutputsBlockDuplicate(t *testing.T) {
+	const size = 100
+	ids := make([]_TypeID, size)
+	origins := make([]_DefOrigin, size)
+	for i := range ids {
+		ids[i] = _TypeID(i + 4)
+		origins[i].defIndex = i
+	}
+	checkDuplicateOutputs(ids, origins)
+	ids[41] = ids[40]
+	defer func() {
+		if recover() == nil {
+			t.Fatal("duplicate inside an unrolled block was not rejected")
+		}
+	}()
+	checkDuplicateOutputs(ids, origins)
 }
 
 func TestAnalyzeForkDependenciesStableLeaf(t *testing.T) {

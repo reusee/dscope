@@ -1095,6 +1095,11 @@ func TestNilInterfacePointerDefinition(t *testing.T) {
 	}
 }
 
+type (
+	forkMissingDepType int
+	forkMissingOutType int
+)
+
 func TestGetDependencyNotFound(t *testing.T) {
 	scope := New()
 	func() {
@@ -1110,6 +1115,23 @@ func TestGetDependencyNotFound(t *testing.T) {
 		}()
 		scope.Get[int]()
 	}()
+}
+
+func TestForkMissingDependency(t *testing.T) {
+	defer func() {
+		r := recover()
+		if r == nil {
+			t.Fatal("expected panic")
+		}
+		msg := fmt.Sprintf("%v", r)
+		if !strings.Contains(msg, "dependency not found") {
+			t.Fatalf("got %v", msg)
+		}
+		if !strings.Contains(msg, "no definition for dscope.forkMissingDepType") {
+			t.Fatalf("error misses the missing type: %v", msg)
+		}
+	}()
+	New(func(dep forkMissingDepType) forkMissingOutType { return 0 })
 }
 
 func TestTryGet(t *testing.T) {

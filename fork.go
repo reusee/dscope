@@ -296,11 +296,75 @@ func buildDefMetaSlow(entry *_TypeIDCacheEntry) *_DefTypeMeta {
 	return entry.defMeta.Load()
 }
 
-func checkDuplicateOutputSlice(ids []_TypeID, origins []_DefOrigin, t reflect.Type, id _TypeID, origin _DefOrigin) {
-	for i, existing := range ids {
-		if existing == id {
-			panic(errWith(ErrBadDefinition, "%v has multiple definitions in the same Fork call: %s and %s", t, origins[i], origin))
+func checkDuplicateOutputs(ids []_TypeID, origins []_DefOrigin) {
+	if len(ids) <= 8 {
+		for i, id := range ids {
+			for j, existing := range ids[:i] {
+				if existing == id {
+					panic(errWith(ErrBadDefinition, "%v has multiple definitions in the same Fork call: %s and %s", typeIDToType(id), origins[j], origins[i]))
+				}
+			}
 		}
+		return
+	}
+	if !isStrictlyIncreasingTypeIDs(ids) {
+		checkDuplicateOutputsMap(ids, origins)
+	}
+}
+
+func isStrictlyIncreasingTypeIDs(ids []_TypeID) bool {
+	i := 1
+	for ; i+31 < len(ids); i += 32 {
+		if ids[i] <= ids[i-1] ||
+			ids[i+1] <= ids[i] ||
+			ids[i+2] <= ids[i+1] ||
+			ids[i+3] <= ids[i+2] ||
+			ids[i+4] <= ids[i+3] ||
+			ids[i+5] <= ids[i+4] ||
+			ids[i+6] <= ids[i+5] ||
+			ids[i+7] <= ids[i+6] ||
+			ids[i+8] <= ids[i+7] ||
+			ids[i+9] <= ids[i+8] ||
+			ids[i+10] <= ids[i+9] ||
+			ids[i+11] <= ids[i+10] ||
+			ids[i+12] <= ids[i+11] ||
+			ids[i+13] <= ids[i+12] ||
+			ids[i+14] <= ids[i+13] ||
+			ids[i+15] <= ids[i+14] ||
+			ids[i+16] <= ids[i+15] ||
+			ids[i+17] <= ids[i+16] ||
+			ids[i+18] <= ids[i+17] ||
+			ids[i+19] <= ids[i+18] ||
+			ids[i+20] <= ids[i+19] ||
+			ids[i+21] <= ids[i+20] ||
+			ids[i+22] <= ids[i+21] ||
+			ids[i+23] <= ids[i+22] ||
+			ids[i+24] <= ids[i+23] ||
+			ids[i+25] <= ids[i+24] ||
+			ids[i+26] <= ids[i+25] ||
+			ids[i+27] <= ids[i+26] ||
+			ids[i+28] <= ids[i+27] ||
+			ids[i+29] <= ids[i+28] ||
+			ids[i+30] <= ids[i+29] ||
+			ids[i+31] <= ids[i+30] {
+			return false
+		}
+	}
+	for ; i < len(ids); i++ {
+		if ids[i] <= ids[i-1] {
+			return false
+		}
+	}
+	return true
+}
+
+func checkDuplicateOutputsMap(ids []_TypeID, origins []_DefOrigin) {
+	positions := make(map[_TypeID]int, len(ids))
+	for i, id := range ids {
+		if j, ok := positions[id]; ok {
+			panic(errWith(ErrBadDefinition, "%v has multiple definitions in the same Fork call: %s and %s", typeIDToType(id), origins[j], origins[i]))
+		}
+		positions[id] = i
 	}
 }
 
@@ -580,7 +644,18 @@ func appendUniqueMetaValue(dst []_Value, d _Value, maxID _TypeID) ([]_Value, _Ty
 }
 
 func findSortedValue(sorted []_Value, id _TypeID) (_Value, bool) {
-	left, right := uint(0), uint(len(sorted))
+	n := len(sorted)
+	if n > 0 {
+		firstID := sorted[0].id
+		lastID := sorted[n-1].id
+		if lastID-firstID == _TypeID(n-1) {
+			if id < firstID || id > lastID {
+				return _Value{}, false
+			}
+			return sorted[int(id-firstID)], true
+		}
+	}
+	left, right := uint(0), uint(n)
 	for left < right {
 		mid := (left + right) >> 1
 		midID := sorted[mid].id
@@ -625,7 +700,6 @@ func newForkerWithEntries(scope Scope, entries []*_TypeIDCacheEntry) *_Forker {
 		if meta.isPointer {
 			v := meta.values[0]
 			origin := _DefOrigin{defIndex: defIdx, defType: defType, outputIndex: -1}
-			checkDuplicateOutputSlice(newDefOrigins, origins, defType.Elem(), v.id, origin)
 			newValuesTemplate = append(newValuesTemplate, v)
 			newDefOrigins = append(newDefOrigins, v.id)
 			origins = append(origins, origin)
@@ -636,7 +710,6 @@ func newForkerWithEntries(scope Scope, entries []*_TypeIDCacheEntry) *_Forker {
 		} else {
 			for i, v := range meta.values {
 				origin := _DefOrigin{defIndex: defIdx, defType: defType, outputIndex: i}
-				checkDuplicateOutputSlice(newDefOrigins, origins, defType.Out(i), v.id, origin)
 				newValuesTemplate = append(newValuesTemplate, v)
 				newDefOrigins = append(newDefOrigins, v.id)
 				origins = append(origins, origin)
@@ -647,6 +720,7 @@ func newForkerWithEntries(scope Scope, entries []*_TypeIDCacheEntry) *_Forker {
 			defSpecs = append(defSpecs, _DefSpec{numValues: uint16(len(meta.values))})
 		}
 	}
+	checkDuplicateOutputs(newDefOrigins, origins)
 	if len(redefinedIDs) > 1 {
 		slices.Sort(redefinedIDs)
 	}
@@ -737,6 +811,46 @@ func newForkerWithEntries(scope Scope, entries []*_TypeIDCacheEntry) *_Forker {
 	}
 }
 
+// validateBackwardForkValues validates graphs whose dependency edges all point
+// towards smaller type IDs. Such a graph is acyclic by construction.
+func validateBackwardForkValues(effective []_Value) (bool, error) {
+	if len(effective) == 0 {
+		return true, nil
+	}
+	firstID := effective[0].id
+	lastID := effective[len(effective)-1].id
+	contiguous := lastID-firstID == _TypeID(len(effective)-1)
+	for i := range effective {
+		value := &effective[i]
+		dependencies := value.typeInfo.Dependencies
+		if len(dependencies) == 0 {
+			continue
+		}
+		for _, depID := range dependencies {
+			if isAlwaysProvided(depID) {
+				continue
+			}
+			if depID >= value.id {
+				return false, nil
+			}
+			if contiguous {
+				if depID >= firstID {
+					continue
+				}
+			} else if _, ok := findSortedValue(effective, depID); ok {
+				continue
+			}
+			return true, errWith(
+				ErrDependencyNotFound,
+				"dependency not found in definition %v, no definition for %v",
+				value.typeInfo.DefType,
+				typeIDToType(depID),
+			)
+		}
+	}
+	return true, nil
+}
+
 func analyzeForkDependencies(
 	base *_StackedMap,
 	effective []_Value,
@@ -744,6 +858,16 @@ func analyzeForkDependencies(
 	redefinedIDs []_TypeID,
 	hasNewDefs bool,
 ) []_TypeID {
+	if base == nil && len(redefinedIDs) == 0 {
+		validated, err := validateBackwardForkValues(effective)
+		if err != nil {
+			panic(err)
+		}
+		if validated {
+			return nil
+		}
+	}
+
 	var smallStates [256]uint8
 	var denseStates []uint8
 	var sparseStates map[_TypeID]uint8
