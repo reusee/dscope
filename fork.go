@@ -398,7 +398,41 @@ func newForkerWithTypes(scope Scope, defs []any, defTypes []reflect.Type) *_Fork
 	return newForkerWithEntries(scope, entries)
 }
 
+func mergeSortedMetaValues(dst, sortedNew, baseValues []_Value) ([]_Value, _TypeID) {
+	dst = slices.Grow(dst, len(sortedNew)+len(baseValues))
+	var maxID _TypeID
+	if n := len(sortedNew); n > 0 {
+		maxID = sortedNew[n-1].id
+	}
+	if n := len(baseValues); n > 0 && baseValues[n-1].id > maxID {
+		maxID = baseValues[n-1].id
+	}
+	i, j := 0, 0
+	for i < len(sortedNew) && j < len(baseValues) {
+		newValue, baseValue := sortedNew[i], baseValues[j]
+		switch {
+		case newValue.id < baseValue.id:
+			dst = append(dst, newValue)
+			i++
+		case newValue.id > baseValue.id:
+			dst = append(dst, baseValue)
+			j++
+		default:
+			dst = append(dst, newValue)
+			i++
+			j++
+		}
+	}
+	dst = append(dst, sortedNew[i:]...)
+	dst = append(dst, baseValues[j:]...)
+	return dst, maxID
+}
+
 func collectEffectiveMeta(base *_StackedMap, sortedNew []_Value, dst []_Value) ([]_Value, _TypeID) {
+	if len(dst) == 0 && base != nil && base.Next == nil && base.count > 2 && !base.isLazyReset() {
+		return mergeSortedMetaValues(dst, sortedNew, base.extra.values)
+	}
+
 	var maxID _TypeID
 	dst = append(dst, sortedNew...)
 	for _, v := range sortedNew {
