@@ -453,6 +453,55 @@ func BenchmarkCollectEffectiveMetaLayeredLarge(b *testing.B) {
 	}
 }
 
+func BenchmarkAnalyzeForkDependenciesLarge(b *testing.B) {
+	const size = 32768
+	info := new(_TypeInfo)
+	values := make([]_Value, size)
+	for i := range values {
+		values[i] = _Value{id: _TypeID(i + 4), typeInfo: info}
+	}
+	maxID := values[len(values)-1].id
+	b.ResetTimer()
+	for b.Loop() {
+		_ = analyzeForkDependencies(nil, values, maxID, nil, false)
+	}
+}
+
+func BenchmarkAnalyzeForkDependenciesChainLarge(b *testing.B) {
+	const size = 32768
+	infos := make([]_TypeInfo, size)
+	values := make([]_Value, size)
+	for i := range values {
+		values[i] = _Value{id: _TypeID(i + 4), typeInfo: &infos[i]}
+		if i > 0 {
+			infos[i].Dependencies = []_TypeID{_TypeID(i + 3)}
+		}
+	}
+	maxID := values[len(values)-1].id
+	b.ResetTimer()
+	for b.Loop() {
+		_ = analyzeForkDependencies(nil, values, maxID, nil, false)
+	}
+}
+
+func TestAnalyzeForkDependenciesStableLeaf(t *testing.T) {
+	for _, firstID := range []_TypeID{4, 260, 300, 1 << 30} {
+		leafID := firstID
+		redefinedID := firstID + 1
+		dependentID := firstID + 2
+		effective := []_Value{
+			{id: leafID, typeInfo: new(_TypeInfo)},
+			{id: redefinedID, typeInfo: &_TypeInfo{Dependencies: []_TypeID{leafID}}},
+			{id: dependentID, typeInfo: &_TypeInfo{Dependencies: []_TypeID{redefinedID}}},
+		}
+		base := (*_StackedMap)(nil).Append(effective)
+		resetIDs := analyzeForkDependencies(base, effective, dependentID, []_TypeID{redefinedID}, false)
+		if len(resetIDs) != 1 || resetIDs[0] != dependentID {
+			t.Fatalf("first ID %d: got reset IDs %v, want [%d]", firstID, resetIDs, dependentID)
+		}
+	}
+}
+
 func TestCollectEffectiveMetaSortedBase(t *testing.T) {
 	const size = 128
 	values := make([]_Value, size)

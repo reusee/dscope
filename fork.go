@@ -745,23 +745,38 @@ func analyzeForkDependencies(
 	hasNewDefs bool,
 ) []_TypeID {
 	var smallStates [256]uint8
-	var largeStates map[_TypeID]uint8
+	var denseStates []uint8
+	var sparseStates map[_TypeID]uint8
 	useSmall := int(maxID) < len(smallStates)
-	if !useSmall {
-		largeStates = make(map[_TypeID]uint8, len(effective))
-	}
+	useDense := useSmall || uint64(maxID) <= uint64(len(effective))*4+256
 	getState := func(id _TypeID) uint8 {
 		if useSmall {
 			return smallStates[id]
 		}
-		return largeStates[id]
+		if denseStates != nil {
+			return denseStates[id]
+		}
+		if sparseStates != nil {
+			return sparseStates[id]
+		}
+		return 0
 	}
 	setState := func(id _TypeID, st uint8) {
 		if useSmall {
 			smallStates[id] = st
-		} else {
-			largeStates[id] = st
+			return
 		}
+		if useDense {
+			if denseStates == nil {
+				denseStates = make([]uint8, int(maxID)+1)
+			}
+			denseStates[id] = st
+			return
+		}
+		if sparseStates == nil {
+			sparseStates = make(map[_TypeID]uint8, len(effective))
+		}
+		sparseStates[id] = st
 	}
 
 	var pathBuf [32]_TypeID
@@ -813,9 +828,25 @@ func analyzeForkDependencies(
 		return reset, nil
 	}
 
-	for _, value := range effective {
-		if _, err := traverse(value); err != nil {
-			panic(err)
+	if len(redefinedIDs) == 0 {
+		for i := range effective {
+			value := &effective[i]
+			if len(value.typeInfo.Dependencies) == 0 {
+				continue
+			}
+			if _, err := traverse(*value); err != nil {
+				panic(err)
+			}
+		}
+	} else {
+		for i := range effective {
+			value := &effective[i]
+			if len(value.typeInfo.Dependencies) == 0 && !containsID(redefinedIDs, value.id) {
+				continue
+			}
+			if _, err := traverse(*value); err != nil {
+				panic(err)
+			}
 		}
 	}
 
