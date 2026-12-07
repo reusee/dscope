@@ -708,6 +708,20 @@ func TestFlatten(t *testing.T) {
 	}
 }
 
+func TestFlattenCacheReusesImmutableResult(t *testing.T) {
+	values := make([]_Value, flattenMergeThreshold)
+	for i := range values {
+		values[i] = _Value{id: _TypeID(i + 4)}
+	}
+	middle := len(values) / 2
+	base := (*_StackedMap)(nil).Append(values[:middle]).Append(values[middle:])
+
+	flat := base.flatten()
+	if cached := base.flatten(); cached != flat {
+		t.Fatal("flatten did not reuse the immutable stack's flattened form")
+	}
+}
+
 func TestFlattenMergedPreservesOverridesAndResets(t *testing.T) {
 	const layerSize = 64
 	initializers := make([]_Initializer, 2*layerSize)
@@ -750,6 +764,32 @@ func TestFlattenMergedPreservesOverridesAndResets(t *testing.T) {
 		}
 		if value.initializer != original {
 			t.Fatalf("value ID %d has the wrong initializer", wantID)
+		}
+	}
+}
+
+func TestFlattenMergedFastPathKeepsTopLayerOverrides(t *testing.T) {
+	const layerSize = 64
+	initializers := make([]_Initializer, 2*layerSize)
+	lower := make([]_Value, layerSize)
+	upper := make([]_Value, layerSize)
+	for i := range lower {
+		lower[i] = _Value{id: _TypeID(i + 4), initializer: &initializers[i]}
+		upper[i] = _Value{id: _TypeID(i + 60), initializer: &initializers[layerSize+i]}
+	}
+	base := (*_StackedMap)(nil).Append(lower).Append(upper)
+
+	flat := base.flatten()
+	if flat.count != 120 {
+		t.Fatalf("got %d values, want 120", flat.count)
+	}
+	for _, value := range flat.extra.values {
+		want := &initializers[value.id-4]
+		if value.id >= 60 {
+			want = &initializers[layerSize+int(value.id-60)]
+		}
+		if value.initializer != want {
+			t.Fatalf("value ID %d has the wrong initializer", value.id)
 		}
 	}
 }

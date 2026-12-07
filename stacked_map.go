@@ -28,16 +28,17 @@ type _StackedMap struct {
 	count  int32
 }
 
-// _StackedMapExtra holds multi-value, index, box-cache, and reset metadata for
-// a value layer. Single-value plain layers leave extra nil.
+// _StackedMapExtra holds multi-value, index, box-cache, reset, and flattened-form
+// metadata for a value layer. Single-value plain layers leave extra nil.
 // When count == 2, values holds only the second _Value (len 1).
 // When count > 2, values holds all count _Values sorted by TypeID.
 type _StackedMapExtra struct {
-	values []_Value
-	index  *[]uint16
-	hitVal atomic.Pointer[_Value]
-	boxes  atomic.Pointer[_BoxTable]
-	reset  *_ResetState
+	values    []_Value
+	index     *[]uint16
+	hitVal    atomic.Pointer[_Value]
+	boxes     atomic.Pointer[_BoxTable]
+	reset     *_ResetState
+	flattened atomic.Pointer[_StackedMap]
 }
 
 type _ResetState struct {
@@ -619,6 +620,20 @@ func (s *_StackedMap) flatten() *_StackedMap {
 	if s == nil {
 		return nil
 	}
+	extra := s.extra
+	if extra != nil {
+		if cached := extra.flattened.Load(); cached != nil {
+			return cached
+		}
+	}
+	flat := s.flattenUncached()
+	if extra != nil && !extra.flattened.CompareAndSwap(nil, flat) {
+		return extra.flattened.Load()
+	}
+	return flat
+}
+
+func (s *_StackedMap) flattenUncached() *_StackedMap {
 	if s.isLazyReset() {
 		baseFlat := s.extra.reset.base.flatten()
 		if baseFlat == nil || baseFlat.count == 0 {
