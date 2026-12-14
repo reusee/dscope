@@ -373,15 +373,21 @@ func TestInjectStructRecursivePointer(t *testing.T) {
 }
 
 func TestInjectStructPointerToInject(t *testing.T) {
-	// This test reproduces a panic where InjectStruct tries to process *Inject[T]
-	// because it implements the isInject interface, but it's not a function.
+	// A pointer to an Inject type satisfies the inject marker exactly as the
+	// value type does, so the field receives the address of the lazy function
+	// instead of being skipped.
 	type S struct {
 		I *Inject[int]
 	}
 	scope := New(Provide(42))
 	var s S
-	// Should not panic. It should simply ignore the field or handle it gracefully.
 	scope.InjectStruct(&s)
+	if s.I == nil {
+		t.Fatal("*Inject[int] field was not injected")
+	}
+	if got := (*s.I)(); got != 42 {
+		t.Fatalf("lazy function resolved %d, want 42", got)
+	}
 }
 
 func TestInjectStructCircularEmbedding(t *testing.T) {

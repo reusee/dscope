@@ -5,8 +5,6 @@ import (
 	"sync/atomic"
 )
 
-// TheoryOfScopeInjectStruct documents struct field injection: how fields are
-// selected and resolved.
 const TheoryOfScopeInjectStruct = `
 dscope inject theory:
 - InjectStruct fills the exported fields of a struct from the scope; it wires
@@ -14,8 +12,9 @@ dscope inject theory:
   a constructor parameter.
 - A field is injected when it carries the tag dscope:"." or dscope:"inject";
   a field of type Inject[T] receives a lazy function that resolves T on
-  demand; an untagged embedded struct is recursed into, allocating nil pointer
-  fields along the way; a field tagged dscope:"-" is skipped.
+  demand; a pointer field of type *Inject[T] receives the address of such a
+  function; an untagged embedded struct is recursed into, allocating nil
+  pointer fields along the way; a field tagged dscope:"-" is skipped.
 - Tagged fields are resolved exactly like any other lookup. Unexported fields
   are never touched.
 - Circular struct embedding is rejected before mutating the target.
@@ -142,7 +141,7 @@ func validateAcyclicEmbeddedStructs(root reflect.Type) {
 			if field.Tag.Get("dscope") != "" {
 				continue
 			}
-			if field.Type.Kind() == reflect.Func && field.Type.Implements(isInjectType) {
+			if field.Type.Implements(isInjectType) {
 				continue
 			}
 			ft := field.Type
@@ -172,14 +171,15 @@ func setReflectedField(field reflect.Value, c *_InjectFieldCache, isInt bool) {
 }
 
 type _InjectFieldInfo struct {
-	Index       int
-	IsInject    bool
-	IsEmbedded  bool
-	IsSignedInt bool
-	Maker       isInjectMaker
-	Type        reflect.Type
-	TypeID      _TypeID
-	cache       atomic.Pointer[_InjectFieldCache]
+	Index           int
+	IsInject        bool
+	IsInjectPointer bool
+	IsEmbedded      bool
+	IsSignedInt     bool
+	Maker           isInjectMaker
+	Type            reflect.Type
+	TypeID          _TypeID
+	cache           atomic.Pointer[_InjectFieldCache]
 }
 
 func collectInjectFieldInfos(structType reflect.Type) []_InjectFieldInfo {
@@ -193,15 +193,15 @@ func collectInjectFieldInfos(structType reflect.Type) []_InjectFieldInfo {
 		if directive == "-" {
 			continue
 		}
-		if field.Type.Kind() == reflect.Func && field.Type.Implements(isInjectType) {
-			injectedType := field.Type.Out(0)
-			maker, _ := reflect.Zero(field.Type).Interface().(isInjectMaker)
+		maker, injectedType, isInjectPointer := injectFieldShape(field.Type)
+		if maker != nil {
 			infos = append(infos, _InjectFieldInfo{
-				Index:    i,
-				IsInject: true,
-				Maker:    maker,
-				Type:     injectedType,
-				TypeID:   getTypeID(injectedType),
+				Index:           i,
+				IsInject:        true,
+				IsInjectPointer: isInjectPointer,
+				Maker:           maker,
+				Type:            injectedType,
+				TypeID:          getTypeID(injectedType),
 			})
 		} else if directive == "." || directive == "inject" {
 			infos = append(infos, _InjectFieldInfo{
@@ -227,6 +227,22 @@ func collectInjectFieldInfos(structType reflect.Type) []_InjectFieldInfo {
 		}
 	}
 	return infos
+}
+
+func injectFieldShape(fieldType reflect.Type) (maker isInjectMaker, injectedType reflect.Type, isPointer bool) {
+	t := fieldType
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
+		isPointer = true
+	}
+	if t.Kind() != reflect.Func || t.NumOut() != 1 || !fieldType.Implements(isInjectType) {
+		return nil, nil, false
+	}
+	maker, _ = reflect.Zero(t).Interface().(isInjectMaker)
+	if maker == nil {
+		return nil, nil, false
+	}
+	return maker, t.Out(0), isPointer
 }
 
 func makeInjectStructFunc(targetType reflect.Type) _InjectStructFunc {
@@ -294,6 +310,11 @@ func makeInjectStructFunc(targetType reflect.Type) _InjectStructFunc {
 func resolveInjectField(scope Scope, info *_InjectFieldInfo) *_InjectFieldCache {
 	if info.IsInject {
 		rv := info.Maker.makeInject(scope)
+		if info.IsInjectPointer {
+			ptr := reflect.New(rv.Type())
+			ptr.Elem().Set(rv)
+			rv = ptr
+		}
 		return &_InjectFieldCache{scope: scope, rv: rv}
 	}
 	v, ok := scope.get(info.TypeID)
