@@ -80,6 +80,7 @@ func sameMethodSignature(a, b reflect.Type) bool {
 // collected one is a Go-promoted duplicate of the same logical provider;
 // a method with a different signature is shadowed, not promoted, and is kept.
 func collectMethods(v reflect.Value, skip map[string]reflect.Type, names map[string]reflect.Type) []any {
+	v = materializeNilEmbeddedModules(v)
 	t := v.Type()
 	var ret []any
 	for i := range v.NumMethod() {
@@ -91,6 +92,67 @@ func collectMethods(v reflect.Value, skip map[string]reflect.Type, names map[str
 		ret = append(ret, v.Method(i).Interface())
 	}
 	return ret
+}
+
+func materializeNilEmbeddedModules(v reflect.Value) reflect.Value {
+	copied, _ := materializeEmbeddedModuleValue(v, make(map[reflect.Type]bool))
+	return copied
+}
+
+func materializeEmbeddedModuleValue(v reflect.Value, active map[reflect.Type]bool) (reflect.Value, bool) {
+	if !v.IsValid() {
+		return v, false
+	}
+	if v.Kind() == reflect.Pointer {
+		t := v.Type()
+		if t.Elem().Kind() != reflect.Struct {
+			return v, false
+		}
+		if active[t] {
+			if v.IsNil() {
+				return reflect.New(t.Elem()), true
+			}
+			return v, false
+		}
+		active[t] = true
+		defer delete(active, t)
+		nilPointer := v.IsNil()
+		if nilPointer {
+			v = reflect.New(t.Elem())
+		}
+		elem, changed := materializeEmbeddedModuleValue(v.Elem(), active)
+		if !nilPointer && !changed {
+			return v, false
+		}
+		result := reflect.New(t.Elem())
+		result.Elem().Set(elem)
+		return result, true
+	}
+	if v.Kind() != reflect.Struct {
+		return v, false
+	}
+	var result reflect.Value
+	changed := false
+	for i := range v.NumField() {
+		fieldType := v.Type().Field(i)
+		if fieldType.PkgPath != "" || !fieldType.Anonymous || !fieldType.Type.Implements(isModuleType) {
+			continue
+		}
+		field, fieldChanged := materializeEmbeddedModuleValue(v.Field(i), active)
+		if !fieldChanged {
+			continue
+		}
+		if !changed {
+			result = reflect.New(v.Type()).Elem()
+			result.Set(v)
+			changed = true
+		}
+		result.Field(i).Set(field)
+	}
+	if !changed {
+		return v, false
+	}
+	return result, true
 }
 
 func methodReceiver(v reflect.Value) reflect.Value {

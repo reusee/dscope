@@ -8,6 +8,15 @@ import (
 	"testing"
 )
 
+func TestMethodsNilEmbeddedPromotion(t *testing.T) {
+	outer := &testMethodsNilPromotedOuter{}
+	defs := Methods(outer)
+	scope := New(defs...)
+	if got := scope.Get[int](); got != 42 {
+		t.Fatalf("got %d, want 42", got)
+	}
+}
+
 func TestMethods(t *testing.T) {
 	s := New(Methods(new(TestMethodsFoo))...)
 	if s.Get[int]() != 42 {
@@ -17,6 +26,10 @@ func TestMethods(t *testing.T) {
 
 type TestMethodsFoo struct {
 	Module
+}
+
+type testMethodsNilPromotedOuter struct {
+	*TestMethodsFoo
 }
 
 func (TestMethodsFoo) Foo() int {
