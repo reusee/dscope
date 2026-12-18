@@ -6,9 +6,18 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
 )
 
 type testMethodsDefinedPointer *TestMethodsFoo
+
+type testMethodsRecursivePointerA *testMethodsRecursivePointerB
+
+type testMethodsRecursivePointerB *testMethodsRecursivePointerA
+
+type testMethodsUnexportedEmbeddedOuter struct {
+	*testMethodsValueMod
+}
 
 func TestMethodsNilEmbeddedPromotion(t *testing.T) {
 	outer := &testMethodsNilPromotedOuter{}
@@ -23,6 +32,38 @@ func TestMethods(t *testing.T) {
 	s := New(Methods(new(TestMethodsFoo))...)
 	if s.Get[int]() != 42 {
 		t.Fatal()
+	}
+}
+
+func TestMethodsNilUnexportedEmbeddedModule(t *testing.T) {
+	outer := &testMethodsUnexportedEmbeddedOuter{}
+	scope := New(Methods(outer)...)
+	if got := scope.Get[int64](); got != 1 {
+		t.Fatalf("got %d, want 1", got)
+	}
+	if got := scope.Get[int32](); got != 2 {
+		t.Fatalf("got %d, want 2", got)
+	}
+}
+
+func TestMethodsRejectsMutuallyRecursivePointerChain(t *testing.T) {
+	done := make(chan any, 1)
+	go func() {
+		defer func() { done <- recover() }()
+		var object testMethodsRecursivePointerA
+		Methods(object)
+	}()
+	select {
+	case p := <-done:
+		if p == nil {
+			t.Fatal("should panic")
+		}
+		err, ok := p.(error)
+		if !ok || !errors.Is(err, ErrBadArgument) {
+			t.Fatalf("expected ErrBadArgument, got %T: %v", p, p)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Methods did not reject mutually recursive pointer types")
 	}
 }
 

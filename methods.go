@@ -1,6 +1,9 @@
 package dscope
 
-import "reflect"
+import (
+	"reflect"
+	"unsafe"
+)
 
 // TheoryOfModuleMethodDiscovery documents how Methods expands a module object
 // into provider functions and which inputs are rejected.
@@ -104,10 +107,26 @@ func materializeNilEmbeddedModules(v reflect.Value) reflect.Value {
 	return copied
 }
 
+// materializeAccessibleValue makes an addressable value obtained through an
+// unexported field usable by reflection without changing the original value.
+func materializeAccessibleValue(v reflect.Value) reflect.Value {
+	if v.IsValid() && !v.CanInterface() && v.CanAddr() {
+		return reflect.NewAt(v.Type(), unsafe.Pointer(v.UnsafeAddr())).Elem()
+	}
+	return v
+}
+
+func setMaterializedField(dst, src reflect.Value) {
+	dst = materializeAccessibleValue(dst)
+	src = materializeAccessibleValue(src)
+	dst.Set(src)
+}
+
 func materializeEmbeddedModuleValue(v reflect.Value, active map[reflect.Type]bool) (reflect.Value, bool) {
 	if !v.IsValid() {
 		return v, false
 	}
+	v = materializeAccessibleValue(v)
 	if v.Kind() == reflect.Pointer {
 		t := v.Type()
 		if t.Elem().Kind() != reflect.Struct {
@@ -130,17 +149,22 @@ func materializeEmbeddedModuleValue(v reflect.Value, active map[reflect.Type]boo
 			return v, false
 		}
 		result := reflect.New(t.Elem())
-		result.Elem().Set(elem)
+		setMaterializedField(result.Elem(), elem)
 		return result, true
 	}
 	if v.Kind() != reflect.Struct {
 		return v, false
 	}
+	if !v.CanAddr() {
+		ptr := reflect.New(v.Type())
+		setMaterializedField(ptr.Elem(), v)
+		v = ptr.Elem()
+	}
 	var result reflect.Value
 	changed := false
 	for i := range v.NumField() {
 		fieldType := v.Type().Field(i)
-		if fieldType.PkgPath != "" || !fieldType.Anonymous || !fieldType.Type.Implements(isModuleType) {
+		if !fieldType.Anonymous || !fieldType.Type.Implements(isModuleType) {
 			continue
 		}
 		field, fieldChanged := materializeEmbeddedModuleValue(v.Field(i), active)
@@ -149,10 +173,10 @@ func materializeEmbeddedModuleValue(v reflect.Value, active map[reflect.Type]boo
 		}
 		if !changed {
 			result = reflect.New(v.Type()).Elem()
-			result.Set(v)
+			setMaterializedField(result, v)
 			changed = true
 		}
-		result.Field(i).Set(field)
+		setMaterializedField(result.Field(i), field)
 	}
 	if !changed {
 		return v, false
