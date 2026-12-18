@@ -8,6 +8,8 @@ import (
 	"testing"
 )
 
+type testMethodsDefinedPointer *TestMethodsFoo
+
 func TestMethodsNilEmbeddedPromotion(t *testing.T) {
 	outer := &testMethodsNilPromotedOuter{}
 	defs := Methods(outer)
@@ -21,6 +23,19 @@ func TestMethods(t *testing.T) {
 	s := New(Methods(new(TestMethodsFoo))...)
 	if s.Get[int]() != 42 {
 		t.Fatal()
+	}
+}
+
+func TestMethodsDefinedPointerChain(t *testing.T) {
+	m := &TestMethodsFoo{}
+	p := testMethodsDefinedPointer(m)
+	defs := Methods(p)
+	if len(defs) != 1 {
+		t.Fatalf("got %d definitions, want 1", len(defs))
+	}
+	scope := New(defs...)
+	if got := scope.Get[int](); got != 42 {
+		t.Fatalf("got %d, want 42", got)
 	}
 }
 

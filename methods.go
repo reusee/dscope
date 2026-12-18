@@ -80,6 +80,11 @@ func sameMethodSignature(a, b reflect.Type) bool {
 // collected one is a Go-promoted duplicate of the same logical provider;
 // a method with a different signature is shadowed, not promoted, and is kept.
 func collectMethods(v reflect.Value, skip map[string]reflect.Type, names map[string]reflect.Type) []any {
+	if v.Kind() == reflect.Pointer && v.Type().Name() != "" {
+		// A defined pointer type has no methods of its own. Discover the
+		// method set of the unnamed pointer to its element instead.
+		v = v.Convert(reflect.PtrTo(v.Type().Elem()))
+	}
 	v = materializeNilEmbeddedModules(v)
 	t := v.Type()
 	var ret []any
