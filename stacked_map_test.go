@@ -49,6 +49,23 @@ func TestStackedMap(t *testing.T) {
 
 }
 
+func TestMergeFlattenedCursorsSkipsExhaustedCursor(t *testing.T) {
+	cursors := []_MetaMergeCursor{
+		{values: []_Value{{id: 1}}},
+		{values: []_Value{{id: 4}, {id: 5}, {id: 6}}},
+	}
+	got := mergeFlattenedCursors(cursors, 4)
+	want := []_TypeID{1, 4, 5, 6}
+	if len(got) != len(want) {
+		t.Fatalf("got %d values, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i].id != want[i] {
+			t.Fatalf("value %d has ID %d, want %d", i, got[i].id, want[i])
+		}
+	}
+}
+
 func BenchmarkStackedMapLoadOne(b *testing.B) {
 	var m *_StackedMap
 	var values []_Value

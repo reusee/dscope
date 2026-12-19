@@ -141,7 +141,8 @@ func validateAcyclicEmbeddedStructs(root reflect.Type) {
 			if field.Tag.Get("dscope") != "" {
 				continue
 			}
-			if field.Type.Implements(isInjectType) {
+			maker, _, _ := injectFieldShape(field.Type)
+			if maker != nil {
 				continue
 			}
 			ft := field.Type
@@ -162,9 +163,15 @@ func isSignedIntKind(k reflect.Kind) bool {
 	return k >= reflect.Int && k <= reflect.Int64
 }
 
-func setReflectedField(field reflect.Value, c *_InjectFieldCache, isInt bool) {
-	if isInt {
+func setReflectedField(field reflect.Value, c *_InjectFieldCache, info *_InjectFieldInfo) {
+	if info.IsSignedInt {
 		field.SetInt(c.intVal)
+		return
+	}
+	if info.IsInjectPointer {
+		ptr := reflect.New(c.rv.Type())
+		ptr.Elem().Set(c.rv)
+		field.Set(ptr)
 		return
 	}
 	field.Set(c.rv)
@@ -265,7 +272,7 @@ func makeInjectStructFunc(targetType reflect.Type) _InjectStructFunc {
 
 	validateAcyclicEmbeddedStructs(t)
 	infos := collectInjectFieldInfos(t)
-	canFastMemo := numDeref == 1 && len(infos) == 1 && !infos[0].IsEmbedded
+	canFastMemo := numDeref == 1 && len(infos) == 1 && !infos[0].IsEmbedded && !infos[0].IsInjectPointer
 
 	return func(scope Scope, value reflect.Value, depth int) {
 		if depth > 64 {
@@ -292,7 +299,7 @@ func makeInjectStructFunc(targetType reflect.Type) _InjectStructFunc {
 				c = resolveInjectField(scope, info)
 				info.cache.Store(c)
 			}
-			setReflectedField(value.Field(info.Index), c, info.IsSignedInt)
+			setReflectedField(value.Field(info.Index), c, info)
 			if canFastMemo && depth == 0 {
 				injectFastMemo.Store(&_InjectFastMemo{
 					typ:        targetType,
@@ -310,11 +317,6 @@ func makeInjectStructFunc(targetType reflect.Type) _InjectStructFunc {
 func resolveInjectField(scope Scope, info *_InjectFieldInfo) *_InjectFieldCache {
 	if info.IsInject {
 		rv := info.Maker.makeInject(scope)
-		if info.IsInjectPointer {
-			ptr := reflect.New(rv.Type())
-			ptr.Elem().Set(rv)
-			rv = ptr
-		}
 		return &_InjectFieldCache{scope: scope, rv: rv}
 	}
 	v, ok := scope.get(info.TypeID)

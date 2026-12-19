@@ -46,6 +46,8 @@ type _ResetState struct {
 	ids   *[]_TypeID   // Sorted types a partial reset layer refreshes.
 	cache atomic.Pointer[sync.Map]
 	last  atomic.Pointer[_initPair]
+	// group holds component states of a composite reset chain.
+	group []*_ResetState
 }
 
 type _initPair struct {
@@ -364,13 +366,17 @@ func containsID(ids []_TypeID, id _TypeID) bool {
 	return ok
 }
 
-func (s *_StackedMap) refreshValue(v _Value) _Value {
-	if v.initializer.DefIsPointer {
+func refreshValueWithState(state *_ResetState, v _Value) _Value {
+	if v.initializer == nil || v.initializer.DefIsPointer {
 		return v
 	}
-	state := s.extra.reset
+	if v.initializer.resetSource != nil {
+		v.initializer = withResetChain(v.initializer, []*_ResetState{state})
+		return v
+	}
+	origInit := v.initializer
 	prevPair := state.last.Load()
-	if prevPair != nil && prevPair.key == v.initializer {
+	if prevPair != nil && prevPair.key == origInit {
 		if prevPair.id == v.id {
 			return prevPair.val
 		}
@@ -378,7 +384,6 @@ func (s *_StackedMap) refreshValue(v _Value) _Value {
 		return v
 	}
 	cache := state.resetCache()
-	origInit := v.initializer
 	loaded, ok := cache.Load(origInit)
 	if !ok {
 		fresh := origInit.reset()
@@ -399,6 +404,10 @@ func (s *_StackedMap) refreshValue(v _Value) _Value {
 	}
 	v.initializer = pair.fresh
 	return v
+}
+
+func (s *_StackedMap) refreshValue(v _Value) _Value {
+	return refreshValueWithState(s.extra.reset, v)
 }
 
 func (s *_StackedMap) forEachLayerValue(fn func(v _Value) bool) bool {
@@ -528,10 +537,18 @@ type _FlattenRefresher struct {
 }
 
 func refreshFlattenedValue(v _Value, refreshers *_FlattenRefresher) _Value {
+	if v.initializer == nil || v.initializer.DefIsPointer {
+		return v
+	}
+	var chain []*_ResetState
 	for r := refreshers; r != nil; r = r.next {
-		if containsID(*r.layer.extra.reset.ids, v.id) {
-			v = r.layer.refreshValue(v)
+		state := r.layer.extra.reset
+		if state.base != nil || (state.ids != nil && containsID(*state.ids, v.id)) {
+			chain = append(chain, state)
 		}
+	}
+	if len(chain) > 0 {
+		v.initializer = withResetChain(v.initializer, chain)
 	}
 	return v
 }
@@ -539,6 +556,7 @@ func refreshFlattenedValue(v _Value, refreshers *_FlattenRefresher) _Value {
 func mergeFlattenedCursors(cursors []_MetaMergeCursor, total int) []_Value {
 	flatValues := make([]_Value, 0, total)
 	if len(cursors) == 2 &&
+		cursors[0].layer != nil && cursors[1].layer != nil &&
 		cursors[0].refreshers == nil && cursors[1].refreshers == nil &&
 		cursors[0].layer.count > 2 && cursors[1].layer.count > 2 {
 		merged, _ := mergeSortedMetaValues(flatValues, cursors[0].layer.extra.values, cursors[1].layer.extra.values)
@@ -599,11 +617,9 @@ func (s *_StackedMap) flattenMerged() *_StackedMap {
 			cursors = append(cursors, _MetaMergeCursor{layer: cur, refreshers: refreshers})
 			total += int(cur.count)
 		}
-		if cur.extra != nil {
-			if reset := cur.extra.reset; reset != nil && reset.base == nil {
-				refreshers = &_FlattenRefresher{layer: cur, next: refreshers}
-				hasRefreshers = true
-			}
+		if cur.extra != nil && cur.extra.reset != nil {
+			refreshers = &_FlattenRefresher{layer: cur, next: refreshers}
+			hasRefreshers = true
 		}
 	}
 	flatValues := mergeFlattenedCursors(cursors, total)
@@ -613,6 +629,107 @@ func (s *_StackedMap) flattenMerged() *_StackedMap {
 	if hb := s.hot.Load(); hb != nil && !hasRefreshers {
 		layer.hot.Store(hb)
 	}
+	return layer
+}
+
+func (s *_StackedMap) flattenDeferred() *_StackedMap {
+	var values []_Value
+	seen := make(map[_TypeID]struct{})
+	var refreshers []*_StackedMap
+	deferValue := func(v _Value) _Value {
+		if v.initializer == nil || v.initializer.DefIsPointer {
+			return v
+		}
+		var chain []*_ResetState
+		for i := len(refreshers) - 1; i >= 0; i-- {
+			state := refreshers[i].extra.reset
+			if state.base != nil || (state.ids != nil && containsID(*state.ids, v.id)) {
+				chain = append(chain, state)
+			}
+		}
+		if len(chain) > 0 {
+			v.initializer = withResetChain(v.initializer, chain)
+		}
+		return v
+	}
+	appendValue := func(v _Value) {
+		if _, ok := seen[v.id]; ok {
+			return
+		}
+		seen[v.id] = struct{}{}
+		values = append(values, deferValue(v))
+	}
+	for cur := s; cur != nil; {
+		if cur.isLazyReset() {
+			refreshers = append(refreshers, cur)
+			cur = cur.extra.reset.base
+			continue
+		}
+		switch cur.count {
+		case 0:
+		case 1:
+			appendValue(cur.val0)
+		case 2:
+			appendValue(cur.val0)
+			appendValue(cur.extra.values[0])
+		default:
+			for _, v := range cur.extra.values {
+				appendValue(v)
+			}
+		}
+		if cur.extra != nil && cur.extra.reset != nil && cur.extra.reset.base == nil {
+			refreshers = append(refreshers, cur)
+		}
+		cur = cur.Next
+	}
+	if len(values) == 0 {
+		return newStackedMapLayer(nil, 0)
+	}
+	slices.SortFunc(values, func(a, b _Value) int {
+		return cmp.Compare(a.id, b.id)
+	})
+	layer := newStackedMapLayer(nil, len(values))
+	layer.copySortedValues(values)
+	layer.buildIndex()
+	return layer
+}
+
+func (s *_StackedMap) flattenAboveLazyMarker(marker *_StackedMap) *_StackedMap {
+	if marker.count == 0 {
+		return s.flattenDeferred()
+	}
+	var buf [32]_Value
+	flatValues := buf[:0]
+	next := marker
+	for cur := s; cur != nil && cur != marker; cur = cur.Next {
+		if cur.extra != nil && cur.extra.reset != nil {
+			next = cur
+			break
+		}
+		switch cur.count {
+		case 0:
+		case 1:
+			flatValues = appendFlattenedLayerValue(flatValues, cur.val0, nil)
+		case 2:
+			flatValues = appendFlattenedLayerValue(flatValues, cur.val0, nil)
+			flatValues = appendFlattenedLayerValue(flatValues, cur.extra.values[0], nil)
+		default:
+			for _, d := range cur.extra.values {
+				flatValues = appendFlattenedLayerValue(flatValues, d, nil)
+			}
+		}
+	}
+	if len(flatValues) == 0 {
+		return next
+	}
+	if len(flatValues) > 1 {
+		slices.SortFunc(flatValues, func(a, b _Value) int {
+			return cmp.Compare(a.id, b.id)
+		})
+	}
+	layer := newStackedMapLayer(next, len(flatValues))
+	layer.copySortedValues(flatValues)
+	layer.buildIndex()
 	return layer
 }
 
@@ -626,6 +743,47 @@ func (s *_StackedMap) flatten() *_StackedMap {
 			return cached
 		}
 	}
+	var firstReset, lazyMarker *_StackedMap
+	for cur := s; cur != nil; cur = cur.Next {
+		if cur.extra == nil || cur.extra.reset == nil ||
+			cur.extra.reset.base != nil || cur.extra.reset.ids == nil ||
+			len(*cur.extra.reset.ids) == 0 {
+			continue
+		}
+		if firstReset == nil {
+			firstReset = cur
+		}
+		if cur.count == 0 {
+			lazyMarker = cur
+			break
+		}
+	}
+	if firstReset == s {
+		if s.count == 0 || (s.Height <= stackHeightLimit && s.Len() < flattenMergeThreshold) {
+			return s
+		}
+		if lazyMarker == nil {
+			flat := s.flattenUncached()
+			if extra != nil && !extra.flattened.CompareAndSwap(nil, flat) {
+				return extra.flattened.Load()
+			}
+			return flat
+		}
+	}
+	if firstReset != nil {
+		marker := firstReset
+		if firstReset == s && lazyMarker != nil {
+			marker = lazyMarker
+		}
+		flat := s.flattenAboveLazyMarker(marker)
+		if flat == s {
+			return s
+		}
+		if extra != nil && !extra.flattened.CompareAndSwap(nil, flat) {
+			return extra.flattened.Load()
+		}
+		return flat
+	}
 	flat := s.flattenUncached()
 	if extra != nil && !extra.flattened.CompareAndSwap(nil, flat) {
 		return extra.flattened.Load()
@@ -636,27 +794,21 @@ func (s *_StackedMap) flatten() *_StackedMap {
 func (s *_StackedMap) flattenUncached() *_StackedMap {
 	if s.isLazyReset() {
 		baseFlat := s.extra.reset.base.flatten()
-		if baseFlat == nil || baseFlat.count == 0 {
+		if baseFlat == nil {
 			return newStackedMapLayer(nil, 0)
 		}
-		n := int(baseFlat.count)
-		layer := newStackedMapLayer(nil, n)
-		switch n {
-		case 1:
-			layer.val0 = s.refreshValue(baseFlat.val0)
-		case 2:
-			layer.val0 = s.refreshValue(baseFlat.val0)
-			layer.extra.values[0] = s.refreshValue(baseFlat.extra.values[0])
-		default:
-			for i, v := range baseFlat.extra.values {
-				rv := s.refreshValue(v)
-				if i == 0 {
-					layer.val0 = rv
-				}
-				layer.extra.values[i] = rv
-			}
+		var ids []_TypeID
+		for value := range baseFlat.iterMeta() {
+			ids = append(ids, value.id)
 		}
-		layer.buildIndex()
+		if len(ids) == 0 {
+			return newStackedMapLayer(nil, 0)
+		}
+		slices.Sort(ids)
+		layer := newStackedMapLayer(baseFlat, 0)
+		layer.Height = baseFlat.Height
+		layer.markRefresh(&ids)
+		layer.extra.reset.cache.Store(s.extra.reset.resetCache())
 		return layer
 	}
 	if s.Len() >= flattenMergeThreshold {
@@ -681,10 +833,8 @@ func (s *_StackedMap) flattenUncached() *_StackedMap {
 				flatValues = appendFlattenedLayerValue(flatValues, d, refreshers)
 			}
 		}
-		if cur.extra != nil {
-			if reset := cur.extra.reset; reset != nil && reset.base == nil {
-				refreshers = append(refreshers, cur)
-			}
+		if cur.extra != nil && cur.extra.reset != nil {
+			refreshers = append(refreshers, cur)
 		}
 	}
 
@@ -726,9 +876,19 @@ func appendFlattenedLayerValue(flatValues []_Value, d _Value, refreshers []*_Sta
 			return flatValues
 		}
 	}
-	for i := len(refreshers) - 1; i >= 0; i-- {
-		if r := refreshers[i]; containsID(*r.extra.reset.ids, id) {
-			d = r.refreshValue(d)
+	if d.initializer != nil && !d.initializer.DefIsPointer && len(refreshers) > 0 {
+		var chain []*_ResetState
+		for i := len(refreshers) - 1; i >= 0; i-- {
+			state := refreshers[i].extra.reset
+			if state == nil {
+				continue
+			}
+			if state.base != nil || (state.ids != nil && containsID(*state.ids, id)) {
+				chain = append(chain, state)
+			}
+		}
+		if len(chain) > 0 {
+			d.initializer = withResetChain(d.initializer, chain)
 		}
 	}
 	return append(flatValues, d)

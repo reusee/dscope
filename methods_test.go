@@ -11,12 +11,45 @@ import (
 
 type testMethodsDefinedPointer *TestMethodsFoo
 
+type testMethodsDefinedRecursivePointer *testMethodsRecursivePointerModule
+
+type testMethodsRecursiveNonModulePointer *testMethodsRecursiveNonModulePointer
+
+type testMethodsRecursiveNonModuleOuter struct {
+	Module
+	Next testMethodsRecursiveNonModulePointer
+}
+
+func (testMethodsRecursiveNonModuleOuter) Value() int { return 42 }
+
 type testMethodsRecursivePointerA *testMethodsRecursivePointerB
 
 type testMethodsRecursivePointerB *testMethodsRecursivePointerA
 
+type testMethodsStateOuter struct {
+	*TestMethodsFoo
+	N int
+}
+
+func (o *testMethodsStateOuter) Own() int64 {
+	o.N++
+	return int64(o.N)
+}
+
+type testMethodsShadowOuter struct {
+	*TestMethodsFoo
+}
+
 type testMethodsUnexportedEmbeddedOuter struct {
 	*testMethodsValueMod
+}
+
+type testMethodsNoProviderInner struct {
+	Module
+}
+
+type testMethodsNoProviderOuter struct {
+	*testMethodsNoProviderInner
 }
 
 func TestMethodsNilEmbeddedPromotion(t *testing.T) {
@@ -28,6 +61,46 @@ func TestMethodsNilEmbeddedPromotion(t *testing.T) {
 	}
 }
 
+func TestMethodsNilEmbeddedPromotionKeepsOuterReceiver(t *testing.T) {
+	outer := &testMethodsStateOuter{}
+	defs := Methods(outer)
+	var own func() int64
+	for _, def := range defs {
+		if fn, ok := def.(func() int64); ok {
+			own = fn
+		}
+	}
+	if own == nil {
+		t.Fatal("outer method not discovered")
+	}
+	if got := own(); got != 1 {
+		t.Fatalf("got %d, want 1", got)
+	}
+	if got := own(); got != 2 {
+		t.Fatalf("got %d, want 2", got)
+	}
+	if outer.N != 2 {
+		t.Fatalf("outer receiver was copied: N = %d, want 2", outer.N)
+	}
+}
+
+func TestMethodsShadowedEmbeddedMethod(t *testing.T) {
+	outer := &testMethodsShadowOuter{}
+	defs := Methods(outer)
+	if len(defs) != 1 {
+		t.Fatalf("got %d definitions, want 1", len(defs))
+	}
+	fn, ok := defs[0].(func() int)
+	if !ok {
+		t.Fatalf("definition has type %T, want func() int", defs[0])
+	}
+	if got := fn(); got != 7 {
+		t.Fatalf("got %d, want 7", got)
+	}
+}
+
+func (*testMethodsShadowOuter) Foo() int { return 7 }
+
 func TestMethods(t *testing.T) {
 	s := New(Methods(new(TestMethodsFoo))...)
 	if s.Get[int]() != 42 {
@@ -35,15 +108,25 @@ func TestMethods(t *testing.T) {
 	}
 }
 
+func TestMethodsNilUnexportedNoProviderModule(t *testing.T) {
+	defs := Methods(&testMethodsNoProviderOuter{})
+	if len(defs) != 0 {
+		t.Fatalf("got %d definitions, want 0", len(defs))
+	}
+}
+
 func TestMethodsNilUnexportedEmbeddedModule(t *testing.T) {
-	outer := &testMethodsUnexportedEmbeddedOuter{}
-	scope := New(Methods(outer)...)
-	if got := scope.Get[int64](); got != 1 {
-		t.Fatalf("got %d, want 1", got)
-	}
-	if got := scope.Get[int32](); got != 2 {
-		t.Fatalf("got %d, want 2", got)
-	}
+	defer func() {
+		p := recover()
+		if p == nil {
+			t.Fatal("should reject a nil unexported anonymous module pointer")
+		}
+		err, ok := p.(error)
+		if !ok || !errors.Is(err, ErrBadArgument) {
+			t.Fatalf("expected ErrBadArgument, got %T: %v", p, p)
+		}
+	}()
+	Methods(&testMethodsUnexportedEmbeddedOuter{})
 }
 
 func TestMethodsRejectsMutuallyRecursivePointerChain(t *testing.T) {
@@ -76,6 +159,51 @@ func TestMethodsDefinedPointerChain(t *testing.T) {
 	}
 	scope := New(defs...)
 	if got := scope.Get[int](); got != 42 {
+		t.Fatalf("got %d, want 42", got)
+	}
+}
+
+func TestMethodsDefinedPointerRecursiveFieldVisitedOnce(t *testing.T) {
+	m := &testMethodsRecursivePointerModule{}
+	m.Next = m
+	defs := Methods(testMethodsDefinedRecursivePointer(m))
+	if len(defs) != 1 {
+		t.Fatalf("got %d definitions, want 1", len(defs))
+	}
+	fn, ok := defs[0].(func() int)
+	if !ok {
+		t.Fatalf("definition has type %T, want func() int", defs[0])
+	}
+	if got := fn(); got != 42 {
+		t.Fatalf("got %d, want 42", got)
+	}
+}
+
+func TestMethodsPointerChainModuleField(t *testing.T) {
+	outer := &struct {
+		Module
+		Inner **TestMethodsFoo
+	}{Inner: new(*TestMethodsFoo)}
+	defs := Methods(outer)
+	if len(defs) != 1 {
+		t.Fatalf("got %d definitions, want 1", len(defs))
+	}
+	scope := New(defs...)
+	if got := scope.Get[int](); got != 42 {
+		t.Fatalf("got %d, want 42", got)
+	}
+}
+
+func TestMethodsIgnoresRecursiveNonModuleField(t *testing.T) {
+	defs := Methods(testMethodsRecursiveNonModuleOuter{})
+	if len(defs) != 1 {
+		t.Fatalf("got %d definitions, want 1", len(defs))
+	}
+	fn, ok := defs[0].(func() int)
+	if !ok {
+		t.Fatalf("definition has type %T, want func() int", defs[0])
+	}
+	if got := fn(); got != 42 {
 		t.Fatalf("got %d, want 42", got)
 	}
 }
@@ -336,6 +464,31 @@ func TestMethodsPointerToNilInterface(t *testing.T) {
 	}
 }
 
+func TestMethodsDuplicateNilPointerToInterfaceRejected(t *testing.T) {
+	type moduleInterface interface {
+		isDscopeModule()
+		Foo() int
+	}
+	type outer struct {
+		Module
+		A *moduleInterface
+		B *moduleInterface
+	}
+	var impl moduleInterface = TestMethodsFoo{}
+	object := &outer{A: &impl}
+	defer func() {
+		p := recover()
+		if p == nil {
+			t.Fatal("should reject a nil pointer to interface after the same type was visited")
+		}
+		err, ok := p.(error)
+		if !ok || !errors.Is(err, ErrBadArgument) {
+			t.Fatalf("expected ErrBadArgument, got %T: %v", p, p)
+		}
+	}()
+	Methods(object)
+}
+
 func TestMethodsPointerToInterfaceModule(t *testing.T) {
 	var holder any = new(TestMethodsFoo)
 	defs := Methods(&holder)
@@ -343,6 +496,14 @@ func TestMethodsPointerToInterfaceModule(t *testing.T) {
 		t.Fatalf("got %d definitions, want 1", len(defs))
 	}
 	scope := New(defs...)
+	if got := scope.Get[int](); got != 42 {
+		t.Fatalf("got %d, want 42", got)
+	}
+}
+
+func TestMethodsInterfaceHoldingNilPointer(t *testing.T) {
+	var holder any = (*TestMethodsFoo)(nil)
+	scope := New(Methods(&holder)...)
 	if got := scope.Get[int](); got != 42 {
 		t.Fatalf("got %d, want 42", got)
 	}
@@ -412,4 +573,27 @@ func TestMethodsDoesNotMutateCallerPointers(t *testing.T) {
 			t.Fatal("Methods materialised and mutated caller's nil *io.Reader pointer on interface chain")
 		}
 	})
+}
+
+func TestMethodsSiblingEmbeddedModulesDoNotDuplicateProviders(t *testing.T) {
+	defs := Methods(new(TestMethodsSiblingOuter))
+	if len(defs) != 1 {
+		t.Fatalf("got %d definitions, want 1", len(defs))
+	}
+	if got := New(defs...).Get[int](); got != 42 {
+		t.Fatalf("got %d, want 42", got)
+	}
+}
+
+type TestMethodsSiblingLeft struct {
+	TestMethodsFoo
+}
+
+type TestMethodsSiblingOuter struct {
+	TestMethodsSiblingLeft
+	TestMethodsSiblingRight
+}
+
+type TestMethodsSiblingRight struct {
+	TestMethodsFoo
 }

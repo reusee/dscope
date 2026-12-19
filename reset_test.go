@@ -116,6 +116,44 @@ func TestResetFork(t *testing.T) {
 	}
 }
 
+func TestResetAbovePartialResetFlatten(t *testing.T) {
+	type Config int
+	type Service int
+	var configCalls, serviceCalls int
+	base := New(
+		func() Config {
+			configCalls++
+			return Config(configCalls)
+		},
+		func(c Config) Service {
+			serviceCalls++
+			return Service(c)
+		},
+	)
+	child := base.Fork(func() Config {
+		configCalls++
+		return 10
+	})
+	if got := child.Get[Service](); got != 10 {
+		t.Fatalf("child Service = %d, want 10", got)
+	}
+	if configCalls != 1 || serviceCalls != 1 {
+		t.Fatalf("initial calls = (%d, %d), want (1, 1)", configCalls, serviceCalls)
+	}
+
+	reset := child.Reset()
+	forked := reset.Fork(
+		func() string { return "x" },
+		func() bool { return true },
+	)
+	if got := forked.Get[Service](); got != 10 {
+		t.Fatalf("forked Service = %d, want 10", got)
+	}
+	if configCalls != 2 || serviceCalls != 2 {
+		t.Fatalf("calls after reset and fork = (%d, %d), want (2, 2)", configCalls, serviceCalls)
+	}
+}
+
 func TestForkResetLayerIsLazy(t *testing.T) {
 	type (
 		Config  int
@@ -208,6 +246,199 @@ func TestResetCacheStaysLazyAcrossForkAndAllTypes(t *testing.T) {
 
 	if got := grandchild.Get[ExtraType](); got != "two" {
 		t.Fatalf("grandchild ExtraType = %q, want %q", got, "two")
+	}
+}
+
+func TestForkResetScopeStaysLazy(t *testing.T) {
+	type Config int
+	type Service int
+	scope := New(
+		func() Config { return 1 },
+		func(c Config) Service { return Service(c) },
+	)
+	reset := scope.Reset()
+	child := reset.Fork(func() string { return "child" })
+
+	cache := reset.values.extra.reset.cache.Load()
+	if cache != nil {
+		n := 0
+		cache.Range(func(_, _ any) bool {
+			n++
+			return true
+		})
+		if n != 0 {
+			t.Fatalf("Fork materialized %d fresh initializers before access", n)
+		}
+	}
+	if got := child.Get[Service](); got != 1 {
+		t.Fatalf("got %d, want 1", got)
+	}
+}
+
+func TestFlattenLazyResetStaysLazy(t *testing.T) {
+	type Config int
+	type Service int
+	scope := New(
+		func() Config { return 1 },
+		func(c Config) Service { return Service(c) },
+	)
+	reset := scope.Reset()
+	flat := reset.values.flatten()
+	if flat == nil {
+		t.Fatal("flatten returned nil")
+	}
+	_ = flat.flatten()
+
+	cache := reset.values.extra.reset.cache.Load()
+	if cache != nil {
+		n := 0
+		cache.Range(func(_, _ any) bool {
+			n++
+			return true
+		})
+		if n != 0 {
+			t.Fatalf("repeated flatten materialized %d fresh initializers", n)
+		}
+	}
+}
+
+func TestFlattenResetForkStackBounded(t *testing.T) {
+	type Config int
+	type Service int
+	scope := New(
+		func() Config { return 1 },
+		func(c Config) Service { return Service(c) },
+	)
+	child := scope.Reset().Fork(func() string { return "x" })
+	for range stackHeightLimit + 4 {
+		child = child.Fork(func() bool { return true })
+	}
+	if child.values.Height > stackHeightLimit+2 {
+		t.Fatalf("stack height grew to %d after repeated forks on a reset scope", child.values.Height)
+	}
+}
+
+func TestFlattenPartialResetAfterLazyResetStaysLazy(t *testing.T) {
+	type Config int
+	type Service int
+	scope := New(
+		func() Config { return 1 },
+		func(c Config) Service { return Service(c) },
+	)
+	reset := scope.Reset()
+	child := reset.Fork(func() Config { return 2 })
+	_ = child.values.flatten()
+
+	cache := reset.values.extra.reset.cache.Load()
+	if cache != nil {
+		n := 0
+		cache.Range(func(_, _ any) bool {
+			n++
+			return true
+		})
+		if n != 0 {
+			t.Fatalf("flatten materialized %d fresh initializers before access", n)
+		}
+	}
+}
+
+func TestFlattenPartialResetForkStackBounded(t *testing.T) {
+	type Config int
+	type Service int
+	scope := New(
+		func() Config { return 1 },
+		func(c Config) Service { return Service(c) },
+	)
+	child := scope.Reset().Fork(func() Config { return 2 })
+	for range stackHeightLimit + 4 {
+		child = child.Fork(func() string { return "x" })
+	}
+	if child.values.Height > stackHeightLimit+2 {
+		t.Fatalf("stack height grew to %d after repeated forks above a partial reset", child.values.Height)
+	}
+}
+
+func TestFlattenRepeatedOverridesStackBounded(t *testing.T) {
+	type Config int
+	type Service int
+	scope := New(
+		func() Config { return 1 },
+		func(c Config) Service { return Service(c) },
+	)
+	child := scope.Reset()
+	for range stackHeightLimit + 4 {
+		child = child.Fork(func() Config { return 2 })
+	}
+	if child.values.Height > stackHeightLimit+2 {
+		t.Fatalf("stack height grew to %d after repeated overrides", child.values.Height)
+	}
+	if got := child.Get[Service](); got != 2 {
+		t.Fatalf("got %d, want 2", got)
+	}
+}
+
+func TestFlattenRepeatedOverridesTwoDefsStackBounded(t *testing.T) {
+	type A int
+	type B int
+	type C int
+	scope := New(
+		func() A { return 1 },
+		func() B { return 1 },
+		func(a A, b B) C { return C(int(a) + int(b)) },
+	)
+	child := scope.Reset()
+	for range stackHeightLimit + 4 {
+		child = child.Fork(
+			func() A { return 2 },
+			func() B { return 2 },
+		)
+	}
+	if child.values.Height > stackHeightLimit+2 {
+		t.Fatalf("stack height grew to %d after repeated overrides", child.values.Height)
+	}
+	if got := child.Get[C](); got != 4 {
+		t.Fatalf("got %d, want 4", got)
+	}
+}
+
+func TestFlattenRepeatedMultiOutputOverridesStackBounded(t *testing.T) {
+	type A int
+	type B int
+	type C int
+	scope := New(
+		func() (A, B) { return 1, 1 },
+		func(a A, b B) C { return C(int(a) + int(b)) },
+	)
+	child := scope.Reset()
+	for range stackHeightLimit + 4 {
+		child = child.Fork(func() (A, B) { return 2, 2 })
+	}
+	if child.values.Height > stackHeightLimit+2 {
+		t.Fatalf("stack height grew to %d after repeated multi-output overrides", child.values.Height)
+	}
+	if got := child.Get[C](); got != 4 {
+		t.Fatalf("got %d, want 4", got)
+	}
+}
+
+func TestForkGeneralDoesNotDropInheritedValue(t *testing.T) {
+	type A int
+	type B int
+	type X int
+	type C int
+	scope := New(
+		func() A { return 1 },
+		func() B { return 10 },
+		func() X { return 100 },
+		func(a A, b B, x X) C { return C(int(a) + int(b) + int(x)) },
+	)
+	child := scope.Fork(func() (A, X) { return 2, 200 })
+	grandchild := child.Fork(func() (A, B) { return 3, 30 })
+	if got := grandchild.Get[X](); got != 200 {
+		t.Fatalf("got %d, want 200", got)
+	}
+	if got := grandchild.Get[C](); got != 233 {
+		t.Fatalf("got %d, want 233", got)
 	}
 }
 

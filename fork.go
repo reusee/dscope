@@ -432,7 +432,7 @@ func newForkerWithTypes(scope Scope, defs []any, defTypes []reflect.Type) *_Fork
 		}
 		e0 := getTypeEntry(t0)
 		meta := getOrBuildDefMeta(e0)
-		if meta.singleFunc1 {
+		if meta.singleFunc1 && !isAlwaysProvided(meta.values[0].id) {
 			return &_Forker{
 				val0TypeInfo: meta.values[0].typeInfo,
 				Signature:    meta.emptySig,
@@ -675,7 +675,7 @@ func findSortedValue(sorted []_Value, id _TypeID) (_Value, bool) {
 func newForkerWithEntries(scope Scope, entries []*_TypeIDCacheEntry) *_Forker {
 	if scope.values == nil && len(entries) == 1 {
 		meta := getOrBuildDefMeta(entries[0])
-		if meta.singleFunc1 {
+		if meta.singleFunc1 && !isAlwaysProvided(meta.values[0].id) {
 			return &_Forker{
 				val0TypeInfo: meta.values[0].typeInfo,
 				Signature:    meta.emptySig,
@@ -702,24 +702,33 @@ func newForkerWithEntries(scope Scope, entries []*_TypeIDCacheEntry) *_Forker {
 		if meta.isPointer {
 			v := meta.values[0]
 			origin := _DefOrigin{defIndex: defIdx, defType: defType, outputIndex: -1}
-			newValuesTemplate = append(newValuesTemplate, v)
 			newDefOrigins = append(newDefOrigins, v.id)
 			origins = append(origins, origin)
-			if _, ok := scope.values.loadMeta(v.id); ok {
-				redefinedIDs = append(redefinedIDs, v.id)
-			}
-			defSpecs = append(defSpecs, _DefSpec{numValues: 1, isPointer: true})
-		} else {
-			for i, v := range meta.values {
-				origin := _DefOrigin{defIndex: defIdx, defType: defType, outputIndex: i}
+			numValues := uint16(0)
+			if !isAlwaysProvided(v.id) {
 				newValuesTemplate = append(newValuesTemplate, v)
-				newDefOrigins = append(newDefOrigins, v.id)
-				origins = append(origins, origin)
+				numValues = 1
 				if _, ok := scope.values.loadMeta(v.id); ok {
 					redefinedIDs = append(redefinedIDs, v.id)
 				}
 			}
-			defSpecs = append(defSpecs, _DefSpec{numValues: uint16(len(meta.values))})
+			defSpecs = append(defSpecs, _DefSpec{numValues: numValues, isPointer: true})
+		} else {
+			numValues := uint16(0)
+			for i, v := range meta.values {
+				origin := _DefOrigin{defIndex: defIdx, defType: defType, outputIndex: i}
+				newDefOrigins = append(newDefOrigins, v.id)
+				origins = append(origins, origin)
+				if isAlwaysProvided(v.id) {
+					continue
+				}
+				newValuesTemplate = append(newValuesTemplate, v)
+				numValues++
+				if _, ok := scope.values.loadMeta(v.id); ok {
+					redefinedIDs = append(redefinedIDs, v.id)
+				}
+			}
+			defSpecs = append(defSpecs, _DefSpec{numValues: numValues})
 		}
 	}
 	checkDuplicateOutputs(newDefOrigins, origins)
@@ -772,7 +781,7 @@ func newForkerWithEntries(scope Scope, entries []*_TypeIDCacheEntry) *_Forker {
 
 	if nNew == 0 && len(resetIDs) == 0 {
 		return &_Forker{
-			Signature: signature,
+			Signature: scope.signature,
 			kind:      forkerKindEmpty,
 		}
 	}
@@ -785,7 +794,9 @@ func newForkerWithEntries(scope Scope, entries []*_TypeIDCacheEntry) *_Forker {
 			kind:         forkerKindSingleFunc1,
 		}
 	}
-	if len(defSpecs) == 2 && nNew == 2 && !defSpecs[0].isPointer && !defSpecs[1].isPointer {
+	if len(defSpecs) == 2 && nNew == 2 &&
+		defSpecs[0].numValues == 1 && defSpecs[1].numValues == 1 &&
+		!defSpecs[0].isPointer && !defSpecs[1].isPointer {
 		return &_Forker{
 			val0TypeInfo: newValuesTemplate[0].typeInfo,
 			val1TypeInfo: newValuesTemplate[1].typeInfo,
@@ -1025,6 +1036,14 @@ func (f *_Forker) Fork(s Scope, defs []any) Scope {
 }
 
 func (f *_Forker) applySingleFunc1Reset(base *_StackedMap, def0 any) Scope {
+	if base != nil && base.count == 1 && base.extra != nil {
+		if reset := base.extra.reset; reset != nil && reset.base == nil && reset.ids != nil &&
+			base.val0.id == f.val0ID && slices.Equal(*reset.ids, f.ResetIDs) {
+			// Replace an equivalent partial reset layer instead of stacking
+			// another one. The new scope gets a fresh reset cache.
+			base = base.Next
+		}
+	}
 	bundle := new(_ForkBundleReset)
 	layer := &bundle.layer
 	if base != nil {
@@ -1083,6 +1102,18 @@ func (f *_Forker) applySingleFunc2(s Scope, d0, d1 any) Scope {
 }
 
 func (f *_Forker) applySingleFunc2Reset(base *_StackedMap, d0, d1 any) Scope {
+	if base != nil && base.count == 2 && base.extra != nil {
+		if reset := base.extra.reset; reset != nil && reset.base == nil && reset.ids != nil &&
+			slices.Equal(*reset.ids, f.ResetIDs) {
+			v1 := base.extra.values[0]
+			if (base.val0.id == f.val0ID && v1.id == f.val1ID) ||
+				(base.val0.id == f.val1ID && v1.id == f.val0ID) {
+				// Replace an equivalent partial reset layer instead of stacking
+				// another one. The new scope gets a fresh reset cache.
+				base = base.Next
+			}
+		}
+	}
 	bundle := new(_ForkBundle2Reset)
 	layer := &bundle.layer
 	if base != nil {
@@ -1132,6 +1163,35 @@ func (f *_Forker) forkGeneral(s Scope, defs []any) Scope {
 	if m != nil {
 		nVals = len(m.NewValuesTemplate)
 		nDefs = len(m.DefSpecs)
+	}
+	if len(f.ResetIDs) > 0 && base != nil && base.extra != nil {
+		if reset := base.extra.reset; reset != nil && reset.base == nil && reset.ids != nil &&
+			slices.Equal(*reset.ids, f.ResetIDs) && base.count == int32(nVals) {
+			sameOutputs := true
+			for _, template := range m.NewValuesTemplate {
+				found := base.val0.id == template.id
+				if !found && base.count == 2 {
+					found = base.extra.values[0].id == template.id
+				}
+				if !found && base.count > 2 {
+					for _, value := range base.extra.values {
+						if value.id == template.id {
+							found = true
+							break
+						}
+					}
+				}
+				if !found {
+					sameOutputs = false
+					break
+				}
+			}
+			if sameOutputs {
+				// Only the layer's own outputs may be replaced. Inherited values
+				// in lower layers must remain reachable.
+				base = base.Next
+			}
+		}
 	}
 
 	var layer *_StackedMap

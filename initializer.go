@@ -2,6 +2,7 @@ package dscope
 
 import (
 	"reflect"
+	"runtime"
 	"sync"
 	"sync/atomic"
 )
@@ -18,7 +19,23 @@ dscope lazy initialization theory:
   including zero and nil interface values.
 - A provider panic must NOT be cached as a permanent failure state.
   Subsequent accesses re-invoke the provider to reproduce the original error.
+- A provider that recursively resolves a value being evaluated by the same
+  goroutine panics with ErrDependencyLoop instead of deadlocking. Other
+  goroutines still wait for the single in-flight evaluation.
 `
+
+type _EvaluationState struct {
+	active sync.Map // goroutine ID -> struct{}
+}
+
+func (s *_EvaluationState) leave(gid uint64) {
+	s.active.Delete(gid)
+}
+
+func (s *_EvaluationState) enter(gid uint64) bool {
+	_, loaded := s.active.LoadOrStore(gid, struct{}{})
+	return !loaded
+}
 
 type _Initializer struct {
 	Def    any
@@ -27,6 +44,13 @@ type _Initializer struct {
 	// records whether result holds multiple outputs.
 	state        atomic.Uint32
 	DefIsPointer bool
+	// resetSource and resetChain describe reset states still to apply.
+	// The chain is ordered from the lowest reset layer to the highest.
+	resetSource *_Initializer
+	resetChain  []*_ResetState
+	// evaluation is shared by reset initializers so recursive evaluation
+	// through Reset is detected as the same provider evaluation.
+	evaluation atomic.Pointer[_EvaluationState]
 }
 
 const (
@@ -44,6 +68,34 @@ var (
 type _MultiResult struct {
 	vals   []reflect.Value
 	ifaces []any
+}
+
+func currentGoroutineID() uint64 {
+	var buf [64]byte
+	n := runtime.Stack(buf[:], false)
+	const prefix = "goroutine "
+	if n <= len(prefix) {
+		return 0
+	}
+	var id uint64
+	for _, c := range buf[len(prefix):n] {
+		if c < '0' || c > '9' {
+			break
+		}
+		id = id*10 + uint64(c-'0')
+	}
+	return id
+}
+
+func (i *_Initializer) evaluationGroup() *_EvaluationState {
+	if s := i.evaluation.Load(); s != nil {
+		return s
+	}
+	created := new(_EvaluationState)
+	if i.evaluation.CompareAndSwap(nil, created) {
+		return created
+	}
+	return i.evaluation.Load()
 }
 
 func initInitializer(i *_Initializer, def any, isPointer bool) {
@@ -78,10 +130,12 @@ func (s *_Initializer) reset() *_Initializer {
 	if s.DefIsPointer {
 		return s
 	}
-	return &_Initializer{
+	fresh := &_Initializer{
 		Def:          s.Def,
 		DefIsPointer: s.DefIsPointer,
 	}
+	fresh.evaluation.Store(s.evaluationGroup())
+	return fresh
 }
 
 func (i *_Initializer) releaseWaiters() {
@@ -153,12 +207,27 @@ func (i *_Initializer) runProvider(scope Scope) {
 }
 
 func (i *_Initializer) evaluate(scope Scope) {
+	gid := currentGoroutineID()
+	var evaluation *_EvaluationState
 	for {
 		s := i.state.Load()
 		if s&initializerStateDone != 0 {
 			return
 		}
-		if s == 0 && i.state.CompareAndSwap(0, initializerStateLocked) {
+		if evaluation == nil {
+			evaluation = i.evaluationGroup()
+		}
+		if gid != 0 {
+			if !evaluation.enter(gid) {
+				panic(errWith(ErrDependencyLoop, "provider recursively evaluates its own result"))
+			}
+			if s == 0 && i.state.CompareAndSwap(0, initializerStateLocked) {
+				defer evaluation.leave(gid)
+				i.runProvider(scope)
+				return
+			}
+			evaluation.leave(gid)
+		} else if s == 0 && i.state.CompareAndSwap(0, initializerStateLocked) {
 			i.runProvider(scope)
 			return
 		}
@@ -166,7 +235,103 @@ func (i *_Initializer) evaluate(scope Scope) {
 	}
 }
 
+func withResetChain(init *_Initializer, chain []*_ResetState) *_Initializer {
+	if init == nil || init.DefIsPointer || len(chain) == 0 {
+		return init
+	}
+	source := init
+	existing := init.resetChain
+	if init.resetSource != nil {
+		source = init.resetSource
+	}
+	combined := make([]*_ResetState, 0, len(existing)+len(chain))
+	for _, states := range [][]*_ResetState{existing, chain} {
+		for _, state := range states {
+			if state != nil {
+				combined = append(combined, state)
+			}
+		}
+	}
+	current := source
+	folded := 0
+	for folded < len(combined) {
+		cache := combined[folded].cache.Load()
+		if cache == nil {
+			break
+		}
+		pair, ok := cache.Load(current)
+		if !ok {
+			break
+		}
+		current = pair.(*_initPair).fresh
+		folded++
+	}
+	if folded == len(combined) {
+		return &_Initializer{
+			Def:          current.Def,
+			DefIsPointer: current.DefIsPointer,
+			resetSource:  current,
+		}
+	}
+	pending := combined[folded:]
+	if len(pending) > 1 {
+		flat := make([]*_ResetState, 0, len(pending))
+		for _, state := range pending {
+			if state.group != nil {
+				flat = append(flat, state.group...)
+			} else {
+				flat = append(flat, state)
+			}
+		}
+		pending = []*_ResetState{{group: flat}}
+	}
+	return &_Initializer{
+		Def:          current.Def,
+		DefIsPointer: current.DefIsPointer,
+		resetSource:  current,
+		resetChain:   pending,
+	}
+}
+
+func resolveResetState(state *_ResetState, current *_Initializer) *_Initializer {
+	if state.group != nil {
+		cache := state.resetCache()
+		if pair, ok := cache.Load(current); ok {
+			return pair.(*_initPair).fresh
+		}
+		fresh := current
+		for _, nested := range state.group {
+			fresh = resolveResetState(nested, fresh)
+		}
+		actual, _ := cache.LoadOrStore(current, &_initPair{
+			key: current, fresh: fresh, id: -1,
+		})
+		return actual.(*_initPair).fresh
+	}
+	cache := state.resetCache()
+	if pair, ok := cache.Load(current); ok {
+		return pair.(*_initPair).fresh
+	}
+	fresh := current.reset()
+	actual, _ := cache.LoadOrStore(current, &_initPair{
+		key: current, fresh: fresh, id: -1,
+	})
+	return actual.(*_initPair).fresh
+}
+
+func (i *_Initializer) resolved() *_Initializer {
+	if i.resetSource == nil {
+		return i
+	}
+	current := i.resetSource.resolved()
+	for _, state := range i.resetChain {
+		current = resolveResetState(state, current)
+	}
+	return current
+}
+
 func (i *_Initializer) get(scope Scope, v _Value) reflect.Value {
+	i = i.resolved()
 	state := i.state.Load()
 	if state&initializerStateDone == 0 {
 		i.evaluate(scope)
@@ -179,6 +344,7 @@ func (i *_Initializer) get(scope Scope, v _Value) reflect.Value {
 }
 
 func (i *_Initializer) getIface(scope Scope, v _Value) any {
+	i = i.resolved()
 	state := i.state.Load()
 	if state&initializerStateDone == 0 {
 		i.evaluate(scope)

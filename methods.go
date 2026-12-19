@@ -2,11 +2,8 @@ package dscope
 
 import (
 	"reflect"
-	"unsafe"
 )
 
-// TheoryOfModuleMethodDiscovery documents how Methods expands a module object
-// into provider functions and which inputs are rejected.
 const TheoryOfModuleMethodDiscovery = `
 dscope module method discovery theory:
 - Each root object has its own discovery state: distinct roots of the same type
@@ -15,11 +12,18 @@ dscope module method discovery theory:
 - A method promoted into an enclosing type by an embedded module is collected
   once: discovery descends into the embedded module only for the module-typed
   fields it holds, skipping every method already collected with the same name
-  and signature. Composing modules by embedding therefore never provides the
-  same type twice.
+  and signature. If several levels use one name with different signatures,
+  each collected signature remains eligible for comparison. Composing modules
+  by embedding therefore never provides the same type twice.
 - A struct passed by value is made addressable first so methods with pointer
   receivers are discovered; a typed nil pointer on a chain is materialised
-  unless the chain ends in an interface.
+  unless the chain ends in an interface. For an addressable struct, a nil
+  anonymous module pointer is allocated in place so promoted methods remain
+  bound to the original receiver; an anonymous interface holding a typed nil
+  pointer is materialised when its field is settable. Unexported fields are not
+  visited. A nil anonymous module pointer, interface, or nil dynamic pointer in
+  an unexported field with exported methods is rejected because it cannot be
+  materialised safely.
 - Pointer levels of one object are visited once, so recursive module fields do
   not collect the same intermediate pointer method set twice.
 - A terminal non-nil interface follows its dynamic value; methods are
@@ -77,111 +81,65 @@ func sameMethodSignature(a, b reflect.Type) bool {
 	return true
 }
 
+// methodVisitType returns the visit key for a method receiver type. Defined
+// pointer types have no methods; collectMethods discovers the method set of
+// their unnamed pointer form, so both forms must share one visit key.
+func methodVisitType(t reflect.Type) reflect.Type {
+	if t.Kind() == reflect.Pointer && t.Name() != "" {
+		return reflect.PtrTo(t.Elem())
+	}
+	return t
+}
+
+func isModuleFieldType(t reflect.Type) bool {
+	if t.Kind() != reflect.Pointer {
+		return t.Implements(isModuleType)
+	}
+	seen := make(map[reflect.Type]bool)
+	for {
+		if t.Implements(isModuleType) {
+			return true
+		}
+		if t.Kind() != reflect.Pointer || seen[t] {
+			return false
+		}
+		seen[t] = true
+		t = t.Elem()
+	}
+}
+
 // collectMethods appends the methods of v that are not already collected from
-// an enclosing embedded type, and records every method name and signature of
-// this level into names. A method with the same name and signature as a
+// an enclosing embedded type, and records each collected method name and
+// signature into names. A method with the same name and signature as a
 // collected one is a Go-promoted duplicate of the same logical provider;
 // a method with a different signature is shadowed, not promoted, and is kept.
-func collectMethods(v reflect.Value, skip map[string]reflect.Type, names map[string]reflect.Type) []any {
+// names keeps all collected signatures for a name so that an intermediate
+// embedded module cannot hide an earlier signature from deeper modules.
+func collectMethods(v reflect.Value, names map[string][]reflect.Type) []any {
 	if v.Kind() == reflect.Pointer && v.Type().Name() != "" {
 		// A defined pointer type has no methods of its own. Discover the
 		// method set of the unnamed pointer to its element instead.
 		v = v.Convert(reflect.PtrTo(v.Type().Elem()))
 	}
-	v = materializeNilEmbeddedModules(v)
 	t := v.Type()
 	var ret []any
 	for i := range v.NumMethod() {
 		method := t.Method(i)
-		names[method.Name] = method.Type
-		if typ, ok := skip[method.Name]; ok && sameMethodSignature(typ, method.Type) {
+		signatures := names[method.Name]
+		duplicate := false
+		for _, signature := range signatures {
+			if sameMethodSignature(signature, method.Type) {
+				duplicate = true
+				break
+			}
+		}
+		if duplicate {
 			continue
 		}
 		ret = append(ret, v.Method(i).Interface())
+		names[method.Name] = append(signatures, method.Type)
 	}
 	return ret
-}
-
-func materializeNilEmbeddedModules(v reflect.Value) reflect.Value {
-	copied, _ := materializeEmbeddedModuleValue(v, make(map[reflect.Type]bool))
-	return copied
-}
-
-// materializeAccessibleValue makes an addressable value obtained through an
-// unexported field usable by reflection without changing the original value.
-func materializeAccessibleValue(v reflect.Value) reflect.Value {
-	if v.IsValid() && !v.CanInterface() && v.CanAddr() {
-		return reflect.NewAt(v.Type(), unsafe.Pointer(v.UnsafeAddr())).Elem()
-	}
-	return v
-}
-
-func setMaterializedField(dst, src reflect.Value) {
-	dst = materializeAccessibleValue(dst)
-	src = materializeAccessibleValue(src)
-	dst.Set(src)
-}
-
-func materializeEmbeddedModuleValue(v reflect.Value, active map[reflect.Type]bool) (reflect.Value, bool) {
-	if !v.IsValid() {
-		return v, false
-	}
-	v = materializeAccessibleValue(v)
-	if v.Kind() == reflect.Pointer {
-		t := v.Type()
-		if t.Elem().Kind() != reflect.Struct {
-			return v, false
-		}
-		if active[t] {
-			if v.IsNil() {
-				return reflect.New(t.Elem()), true
-			}
-			return v, false
-		}
-		active[t] = true
-		defer delete(active, t)
-		nilPointer := v.IsNil()
-		if nilPointer {
-			v = reflect.New(t.Elem())
-		}
-		elem, changed := materializeEmbeddedModuleValue(v.Elem(), active)
-		if !nilPointer && !changed {
-			return v, false
-		}
-		result := reflect.New(t.Elem())
-		setMaterializedField(result.Elem(), elem)
-		return result, true
-	}
-	if v.Kind() != reflect.Struct {
-		return v, false
-	}
-	if !v.CanAddr() {
-		ptr := reflect.New(v.Type())
-		setMaterializedField(ptr.Elem(), v)
-		v = ptr.Elem()
-	}
-	var result reflect.Value
-	changed := false
-	for i := range v.NumField() {
-		fieldType := v.Type().Field(i)
-		if !fieldType.Anonymous || !fieldType.Type.Implements(isModuleType) {
-			continue
-		}
-		field, fieldChanged := materializeEmbeddedModuleValue(v.Field(i), active)
-		if !fieldChanged {
-			continue
-		}
-		if !changed {
-			result = reflect.New(v.Type()).Elem()
-			setMaterializedField(result, v)
-			changed = true
-		}
-		setMaterializedField(result.Field(i), field)
-	}
-	if !changed {
-		return v, false
-	}
-	return result, true
 }
 
 func methodReceiver(v reflect.Value) reflect.Value {
@@ -196,12 +154,30 @@ func methodReceiver(v reflect.Value) reflect.Value {
 	return ptr
 }
 
-func makeMethodNames(v reflect.Value, skip map[string]reflect.Type) map[string]reflect.Type {
-	names := make(map[string]reflect.Type, len(skip)+v.NumMethod())
-	for name, typ := range skip {
-		names[name] = typ
+func makeMethodNames(v reflect.Value, skip map[string][]reflect.Type) map[string][]reflect.Type {
+	if skip != nil {
+		return skip
 	}
-	return names
+	return make(map[string][]reflect.Type, v.NumMethod())
+}
+
+func materializeNilInterfaceModule(field reflect.Value) {
+	if field.Kind() != reflect.Interface || field.IsNil() {
+		return
+	}
+	dynamic := field.Elem()
+	if dynamic.Kind() != reflect.Pointer || !dynamic.IsNil() {
+		return
+	}
+	if field.CanSet() {
+		field.Set(reflect.New(dynamic.Type().Elem()))
+		return
+	}
+	for i := range field.Type().NumMethod() {
+		if field.Type().Method(i).PkgPath == "" {
+			panic(errWith(ErrBadArgument, "cannot materialize nil dynamic module %v", field.Type()))
+		}
+	}
 }
 
 type _MethodDiscovery struct {
@@ -209,39 +185,60 @@ type _MethodDiscovery struct {
 	ret          []any
 }
 
-func (d *_MethodDiscovery) extend(v reflect.Value, skip map[string]reflect.Type) {
+func (d *_MethodDiscovery) extend(v reflect.Value, skip map[string][]reflect.Type) {
 	d.extendWithOuter(v, skip, nil)
 }
 
-func (d *_MethodDiscovery) extendInterface(v reflect.Value, skip map[string]reflect.Type) {
+func (d *_MethodDiscovery) extendInterface(v reflect.Value, skip map[string][]reflect.Type) {
 	d.extend(methodReceiver(v.Elem()), skip)
 }
 
-func (d *_MethodDiscovery) extendStruct(v reflect.Value, t reflect.Type, names map[string]reflect.Type) {
+func (d *_MethodDiscovery) extendStruct(v reflect.Value, t reflect.Type, names map[string][]reflect.Type) {
 	if t.Kind() != reflect.Struct {
 		return
 	}
 	for i := range t.NumField() {
 		field := t.Field(i)
-		if field.PkgPath != "" {
+		fieldType := field.Type
+		isModuleField := fieldType.Implements(isModuleType)
+		if !isModuleField && field.PkgPath == "" {
+			isModuleField = isModuleFieldType(fieldType)
+		}
+		if !isModuleField {
 			continue
 		}
-		if !field.Type.Implements(isModuleType) {
-			continue
-		}
-		var skip map[string]reflect.Type
+		var skip map[string][]reflect.Type
 		if field.Anonymous {
 			skip = names
 		}
-		d.extend(methodReceiver(v.Field(i)), skip)
+		fieldValue := v.Field(i)
+		if field.Anonymous {
+			materializeNilInterfaceModule(fieldValue)
+		}
+		if field.PkgPath != "" {
+			if field.Anonymous &&
+				(fieldValue.Kind() == reflect.Pointer || fieldValue.Kind() == reflect.Interface) &&
+				fieldValue.IsNil() {
+				for j := range field.Type.NumMethod() {
+					if field.Type.Method(j).PkgPath == "" {
+						panic(errWith(ErrBadArgument, "cannot materialize nil unexported anonymous module %v", field.Type))
+					}
+				}
+			}
+			continue
+		}
+		if field.Anonymous && fieldValue.Kind() == reflect.Pointer && fieldValue.IsNil() && fieldValue.CanSet() {
+			// Keep promoted methods bound to the original receiver.
+			fieldValue.Set(reflect.New(fieldValue.Type().Elem()))
+		}
+		d.extend(methodReceiver(fieldValue), skip)
 	}
 }
 
 func (d *_MethodDiscovery) extendPointerChain(
 	v reflect.Value,
 	t reflect.Type,
-	skip map[string]reflect.Type,
-	names map[string]reflect.Type,
+	names map[string][]reflect.Type,
 	outerType reflect.Type,
 ) {
 	base := t
@@ -267,9 +264,10 @@ func (d *_MethodDiscovery) extendPointerChain(
 			v = reflect.New(v.Type().Elem())
 		}
 		if t.Kind() == reflect.Pointer {
-			collected := collectMethods(v, skip, names)
-			if !d.visitedTypes[v.Type()] {
-				d.visitedTypes[v.Type()] = true
+			collected := collectMethods(v, names)
+			visitType := methodVisitType(v.Type())
+			if !d.visitedTypes[visitType] {
+				d.visitedTypes[visitType] = true
 				d.ret = append(d.ret, collected...)
 			}
 			continue
@@ -285,9 +283,29 @@ func (d *_MethodDiscovery) extendPointerChain(
 	d.extendStruct(v, t, names)
 }
 
+func hasNilPointerToInterface(v reflect.Value, t reflect.Type) bool {
+	for {
+		if t.Kind() == reflect.Interface {
+			return v.IsNil()
+		}
+		if t.Kind() != reflect.Pointer {
+			return false
+		}
+		if v.IsNil() {
+			base := t
+			for base.Kind() == reflect.Pointer {
+				base = base.Elem()
+			}
+			return base.Kind() == reflect.Interface
+		}
+		v = v.Elem()
+		t = t.Elem()
+	}
+}
+
 func (d *_MethodDiscovery) extendWithOuter(
 	v reflect.Value,
-	skip map[string]reflect.Type,
+	skip map[string][]reflect.Type,
 	outerType reflect.Type,
 ) {
 	if !v.IsValid() {
@@ -306,10 +324,17 @@ func (d *_MethodDiscovery) extendWithOuter(
 
 	t := v.Type()
 	validateFiniteMethodsPointerChain(t)
-	if d.visitedTypes[t] {
+	if hasNilPointerToInterface(v, t) {
+		if outerType == nil {
+			outerType = t
+		}
+		panic(errWith(ErrBadArgument, "nil pointer to interface %v", outerType))
+	}
+	visitType := methodVisitType(t)
+	if d.visitedTypes[visitType] {
 		return
 	}
-	d.visitedTypes[t] = true
+	d.visitedTypes[visitType] = true
 	if outerType == nil {
 		outerType = t
 	}
@@ -325,8 +350,8 @@ func (d *_MethodDiscovery) extendWithOuter(
 	}
 
 	names := makeMethodNames(v, skip)
-	d.ret = append(d.ret, collectMethods(v, skip, names)...)
-	d.extendPointerChain(v, t, skip, names, outerType)
+	d.ret = append(d.ret, collectMethods(v, names)...)
+	d.extendPointerChain(v, t, names, outerType)
 }
 
 func Methods(objects ...any) (ret []any) {

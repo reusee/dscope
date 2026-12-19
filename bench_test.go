@@ -671,6 +671,29 @@ func TestCollectEffectiveMetaMergedLayers(t *testing.T) {
 	}
 }
 
+func TestMergeSortedMetaLayersSkipsExhaustedCursor(t *testing.T) {
+	lower := make([]_Value, 31)
+	for i := range lower {
+		lower[i] = _Value{id: _TypeID(i + 4)}
+	}
+	base := (*_StackedMap)(nil).Append(lower)
+	base = base.Append([]_Value{{id: 100}})
+	got, _ := mergeSortedMetaLayers(base, []_Value{{id: 1}}, nil)
+	want := []_TypeID{1}
+	for id := _TypeID(4); id <= 34; id++ {
+		want = append(want, id)
+	}
+	want = append(want, 100)
+	if len(got) != len(want) {
+		t.Fatalf("got %d values, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i].id != want[i] {
+			t.Fatalf("value %d has ID %d, want %d", i, got[i].id, want[i])
+		}
+	}
+}
+
 // BenchmarkForkLookup isolates the lookup of a cached forker.
 func BenchmarkForkLookup(b *testing.B) {
 	scope := New()

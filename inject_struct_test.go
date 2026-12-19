@@ -390,6 +390,23 @@ func TestInjectStructPointerToInject(t *testing.T) {
 	}
 }
 
+func TestInjectStructPointerToInjectDoesNotSharePointer(t *testing.T) {
+	type S struct {
+		I *Inject[int]
+	}
+	scope := New(Provide(42))
+	var a, b S
+	scope.InjectStruct(&a)
+	scope.InjectStruct(&b)
+	if a.I == nil || b.I == nil {
+		t.Fatal("pointer Inject field was not injected")
+	}
+	*a.I = func() int { return 99 }
+	if got := (*b.I)(); got != 42 {
+		t.Fatalf("mutating one target changed another: got %d, want 42", got)
+	}
+}
+
 func TestInjectStructCircularEmbedding(t *testing.T) {
 	// This test verifies that InjectStruct detects circular embedding and panics
 	// instead of causing a stack overflow.
@@ -448,6 +465,26 @@ func TestInjectStructIgnoredTag(t *testing.T) {
 	}
 	if target.EmbeddedVal.Val != 0 {
 		t.Fatalf("EmbeddedVal.Val = %d, want 0", target.EmbeddedVal.Val)
+	}
+}
+
+func TestInjectStructInjectCarrierCycleRejectedUpFront(t *testing.T) {
+	var root TestInjectCycleOuter
+	func() {
+		defer func() {
+			p := recover()
+			if p == nil {
+				t.Fatal("should reject circular embedding through an Inject carrier")
+			}
+			err, ok := p.(error)
+			if !ok || !errors.Is(err, ErrBadArgument) {
+				t.Fatalf("expected ErrBadArgument, got %T: %v", p, p)
+			}
+		}()
+		New().InjectStruct(&root)
+	}()
+	if root.TestInjectCycleLazy != nil {
+		t.Fatal("InjectStruct allocated embedded pointers before rejecting circular type")
 	}
 }
 
@@ -534,4 +571,13 @@ func TestInjectStructCircularEmbeddingRejectedUpFront(t *testing.T) {
 			t.Fatalf("Right branch not injected: %+v", d.Right)
 		}
 	})
+}
+
+type TestInjectCycleOuter struct {
+	*TestInjectCycleLazy
+}
+
+type TestInjectCycleLazy struct {
+	Inject[int]
+	*TestInjectCycleOuter
 }

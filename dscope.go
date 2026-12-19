@@ -111,8 +111,6 @@ func forkKeyFromTypes(signature _Hash, defTypes []reflect.Type) (ret _Hash) {
 	return
 }
 
-// TheoryOfScopeCore documents the fundamental model of dscope: an immutable,
-// type-keyed container of lazily evaluated definitions.
 const TheoryOfScopeCore = `
 dscope core theory:
 - A Scope is an immutable, type-keyed container. Every provided value is
@@ -127,6 +125,9 @@ dscope core theory:
   available, bound to the current scope, and cannot be overridden: they are
   the escape hatches through which providers interact with the scope
   dynamically.
+- Built-in output types always use these bindings. A definition that adds no
+  other output type is validated but otherwise ignored: it adds no layer and
+  does not trigger recomputation.
 - Every public operation — Get, TryGet, Assign, InjectStruct, AllTypes —
   reflects the effective definitions of the scope it is invoked on.
 `
@@ -141,7 +142,8 @@ dscope definition theory:
 - Public scope construction validates every definition before deriving type
   identity: nil definitions, nil function or pointer definitions, functions
   that return nothing, variadic functions, and non-function non-pointer
-  values are rejected.
+  values are rejected. A typed nil module pointer is rejected as a definition;
+  direct Methods discovery may still materialize it.
 - Two definitions in the same Fork call must not produce the same type; a
   duplicate is rejected with an error naming both conflicting definitions.
 - Invalid definitions produce structured dscope errors rather than leaking
@@ -422,6 +424,10 @@ func (scope Scope) forkMany(defs []any) Scope {
 	var moduleObjects []any
 	for _, def := range defs {
 		if module, ok := def.(isModule); ok {
+			value := reflect.ValueOf(def)
+			if value.Kind() == reflect.Pointer && value.IsNil() {
+				throwNilDef(def, true)
+			}
 			moduleObjects = append(moduleObjects, module)
 		}
 	}

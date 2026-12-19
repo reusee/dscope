@@ -1,6 +1,9 @@
 package dscope
 
-import "testing"
+import (
+	"errors"
+	"testing"
+)
 
 type mod1 struct {
 	Module
@@ -67,4 +70,22 @@ func TestForkNoProviderModuleAddsNoLayer(t *testing.T) {
 	if forked.signature != base.signature {
 		t.Fatal("fork signature changed")
 	}
+}
+
+func TestNilModuleDefinition(t *testing.T) {
+	var module *mod1
+	defer func() {
+		p := recover()
+		if p == nil {
+			t.Fatal("nil module definition should panic")
+		}
+		err, ok := p.(error)
+		if !ok {
+			t.Fatalf("panic value not an error: %v", p)
+		}
+		if !errors.Is(err, ErrBadArgument) {
+			t.Fatalf("expected ErrBadArgument, got %T: %v", p, p)
+		}
+	}()
+	New(module)
 }
